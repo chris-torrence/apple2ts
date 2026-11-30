@@ -4,7 +4,7 @@ import { decodeDiskData } from "./decodedisk"
 import { doPauseDiskDrive, doResetDiskDrive, iwmDiskChange35 } from "./diskdata"
 import { fluxBuildCheckpoints, fluxLand, isFluxTrack } from "./fluxtrack"
 import { enableHardDrive } from "./harddrivedata"
-import { DRIVE, canDriveTakeImage, FLUX_KIND, isHardDriveImage, isThreePointFiveInchImage, updateWozCrc } from "../../common/utility"
+import { DRIVE, canDriveTakeImage, FLUX_KIND, is2ImgWriteProtected, isHardDriveImage, isThreePointFiveInchImage, updateWozCrc } from "../../common/utility"
 import { getMachineCapabilities } from "../../common/machine_profile"
 import { getCurrentMachineName, setIigsCloudLayerFilename } from "../memory"
 import { buildFloppy35Bitstream, FLOPPY35_OPTIMAL_TIMING } from "./floppy35"
@@ -33,17 +33,14 @@ const initDriveState = (index: number, drive: number, hardDrive: boolean): Drive
     writableFileHandle: null,
     lastAppleWriteTime: -1,
     optimalTiming: 32,  // bits per 125 ns, so 32 = 4 µs
-    // Index 4 is the IIgs's built-in slot-5 Sony drive: a 3.5" mechanism even
-    // while empty. The identity cannot wait for media, or an empty bay answers
-    // the 5.25" status path and software polling disk-in-place (ZZ Copy launched
-    // from a slot-7 hard drive) starts "Reading..." instead of asking for the
-    // source disk. Mounting a 5.25" image here overrides it during decode.
-    // Index 5 is the second slot-5 bay, i.e. the external drive connector: it is
-    // only a mechanism once media is mounted (decodeDisk sets is35), otherwise
-    // the machine would report two Sony drives and GS/OS 6.0.1 on ROM 03 grew
-    // its boot allocation by one device, which parked a relocation record on a
-    // bank boundary and made the Finder fail with $110A (AGENTS.md section 11.9).
-    is35: index === 4,
+    // gssquared's IWM2 always builds both 3.5" mechanisms (drives[1][0] and
+    // drives[1][1]), so both slot-5 bays answer the Sony status table while
+    // empty. That matters before media arrives: ZZ Copy's "INSERT TARGET" screen
+    // asks which drive to put the target in and only offers a drive the
+    // mechanism probe found installed, so an empty bay-2 that claims "no drive"
+    // hides the second slot and forces the single-drive swap dance. Mounting a
+    // 5.25" image overrides this during decode.
+    is35: index === 4 || index === 5,
     blockMedia35: false,
     spindleOn: false,
     enable35: false,
@@ -393,9 +390,14 @@ export const doSetEmuDriveNewData = (props: DriveProps, forceIndex: boolean = fa
   }
 
   driveState[index] = initDriveState(index, drive, isHardDrive)
-  // An insert must not clear the latch the preceding eject raised (KEGS config.c).
-  driveState[index].diskSwitched =
-    Boolean(prevDrive?.diskSwitched) || hasRequestedMedia || (prevDrive?.filename ?? "") !== ""
+  // The disk-switched latch means "the media came out since the firmware last
+  // reset the switch". gssquared's Floppy35_woz::mount() clears it and
+  // unmount() raises it, so a mount has to clear the eject latch, and removing
+  // the media has to raise it. Keeping the eject latch across an insert makes a
+  // copier's disk-change check read the just-inserted target as ejected.
+  driveState[index].diskSwitched = hasRequestedMedia
+    ? false
+    : Boolean(prevDrive?.diskSwitched) || (prevDrive?.filename ?? "") !== ""
   if (preserveHead) {
     driveState[index].quarterTrack = savedQuarterTrack
     driveState[index].prevQuarterTrack = savedPrevQuarterTrack
@@ -405,8 +407,11 @@ export const doSetEmuDriveNewData = (props: DriveProps, forceIndex: boolean = fa
   if (props.filename) setIigsCloudLayerFilename(props.filename)
   // Mounting new media keeps the user's write-protect choice for that drive;
   // the UI sends it in the new-data message, and dropping it here silently
-  // unprotects a protected disk every time an image is inserted.
-  driveState[index].isWriteProtected = props.isWriteProtected
+  // unprotects a protected disk every time an image is inserted. A .2mg's
+  // header lock (flags bit 31) is the image telling us it is read-only, so it
+  // has to win over the message's default `false` and reach the 3.5" drive's
+  // "disk locked" status selector (see is2ImgWriteProtected).
+  driveState[index].isWriteProtected = props.isWriteProtected || is2ImgWriteProtected(props.diskData)
   driveData[index] = decodeDiskData(driveState[index], props.diskData, forceIndex)
   if (driveData[index].length === 0) {
     driveState[index].filename = ""

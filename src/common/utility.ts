@@ -674,6 +674,18 @@ export const isThreePointFiveInchImage = (filename: string, fileSize: number) =>
   return false
 }
 
+// A 2IMG header stores its flags word at $10 little-endian; bit 31 is the media
+// lock ("write-protected"). That is the only place a .2mg records write
+// protection, and the IIgs slot-5 drive has to answer its "disk locked" status
+// selector from it (ZZ Copy and other copiers check that line). No magic/offset
+// parsing is needed here: the header flags are at a fixed offset.
+export const is2ImgWriteProtected = (diskData?: Uint8Array) => {
+  if (!diskData || diskData.length < 64) return false
+  const is2IMG = diskData[0] === 0x32 && diskData[1] === 0x49 &&
+    diskData[2] === 0x4D && diskData[3] === 0x47
+  return is2IMG && (diskData[0x13] & 0x80) !== 0
+}
+
 export const isHardDriveImage = (filename: string, fileSize: number) => {
   const f = filename.toLowerCase()
   if (/\.(?:woz|dsk|do)(?:$|[^a-z0-9])/.test(f)) {

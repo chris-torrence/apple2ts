@@ -16,6 +16,7 @@ import {
   separateUrlAndComment,
   updateWozCrc,
   getDiskBlobForSync,
+  is2ImgWriteProtected,
 } from "../../../common/utility"
 import { clearDialogMessageContext, hasDialogMessageContext, showGlobalProgressModal } from "../../ui_utilities"
 import { passSetDriveNewData, requestSetDriveNewData, passSetDriveProps, passSetBinaryBlock, passPasteText, handleGetRunMode, handleGetMachineName, passSetRunMode } from "../../main2worker"
@@ -176,6 +177,9 @@ const setDiskData = (
   }
   driveProps[index].filename = getCleanDiskFilename(filename)
   driveProps[index].diskData = data
+  // A locked .2mg (2IMG flags bit 31) is read-only media: show the drive panel's
+  // lock and pass it on so the worker's slot-5 "disk locked" selector agrees.
+  driveProps[index].isWriteProtected = driveProps[index].isWriteProtected || is2ImgWriteProtected(data)
   driveProps[index].lastLocalFileWriteTime = lastLocalFileWriteTime
   driveProps[index].cloudData = cloudData
   driveProps[index].writableFileHandle = writableFileHandle

@@ -70,9 +70,13 @@ testWithDisk("ejecting the slot-5 disk leaves the image mounted but reports an e
   expect(sense(1, 1, 0, 0)).toBe(1)
 
   // Inserting media again puts the disk back in place; the boot disk is still
-  // there to be read once the program accepts it as the source.
+  // there to be read once the program accepts it as the source. gssquared's
+  // mount() clears the disk-switched latch, and that is what lets the copier
+  // accept the disk it just received instead of reading it as still ejected.
   mount35("Disk 1.2mg")
   const restored = getDriveStateByIndex(4)
   expect(restored.diskInPlace).toBe(true)
+  expect(restored.diskSwitched).toBe(false)
   expect(sense(0, 0, 0, 1)).toBe(0)
+  expect(sense(1, 1, 0, 0)).toBe(0)
 })

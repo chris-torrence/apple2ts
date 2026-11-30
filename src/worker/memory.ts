@@ -20,7 +20,7 @@ import { isDebugging, setIigsSpeedRegister, getIigsBeamPos, getIigsVideoClock, g
 import { iigsClock } from "./iigs_clock"
 import { iigsADB } from "./iigs_adb"
 import { iigsEnsoniq, docAccess } from "./devices/iigs_ensoniq"
-import { iwmAdvance35, iwmAdvance525Write, iwmFloppySpinning, iwmFlushWrites35, iwmGetSense35, iwmReadDataRegister, iwmReadHandshake35, iwmReadSense525, iwmRebase525Timing, iwmReset35Lines, iwmReset525PendingWrites, iwmResetTiming, iwmStepHead, iwmSyncDriveEnables35, iwmWriteDataRegister35, iwmWriteDataRegister525 } from "./devices/diskdata"
+import { iwmAdvance35, iwmAdvance525Write, iwmFloppySpinning, iwmFlushWrites35, iwmGetSense35, iwmReadDataRegister, iwmReadHandshake35, iwmReadSense525, iwmRebase525Timing, iwmReset35Lines, iwmReset525PendingWrites, iwmResetTiming, iwmSettleWriteBurst35, iwmStepHead, iwmSyncDriveEnables35, iwmWriteDataRegister35, iwmWriteDataRegister525 } from "./devices/diskdata"
 import { getDriveBitstreamByIndex, getDriveDataByIndex, getDriveStateByIndex } from "./devices/drivestate"
 
 // 0x00000: main memory
@@ -508,6 +508,15 @@ export const iigsSetIwmEnable35 = (enable35: boolean) => {
 }
 // $C031 write: the Disk Control Port drives the IIgs floppy drives.
 export const iigsWriteDiskControlPort = (value: number) => {
+  // gssquared IWM2::write() fast-forwards before decoding the write, so a 3.5"
+  // byte still shifting finishes on the track of the bay that queued it before
+  // EN35/HDSEL change which drive the LSS is looking at.
+  if (iwmEnable35) {
+    const drive = IWM_FLOPPY_BASE[5] + iwmDriveSelect
+    const cycles = iigsDiskBitCellCycles35(drive)
+    iwmAdvance35(drive, iwmFloppySpinning(drive, iwmEnblAsserted()), cycles)
+    iwmSettleWriteBurst35(cycles)
+  }
   iwmDiskRegister = value
   iigsSetIwmEnable35((value & 0x40) !== 0)
 }
@@ -2044,6 +2053,17 @@ const memSetSoftSwitch = (addr: number, value: number) => {
     // Apple IIgs built-in IWM ($C0E0-$C0EF)
     if (currentMachineName === "APPLE2GS" && addr >= 0xC0E0 && addr <= 0xC0EF) {
         const reg = addr & 0x0F
+        // gssquared IWM2::write() starts with fast_forward() while the lines
+        // still select whatever the previous access left. That matters most for
+        // a 3.5" burst: a byte still shifting belongs to the drive that queued
+        // it, so it has to finish there before SEL/ENBL/HDSEL reroute the LSS.
+        if (iwmEnable35) {
+            const settleDrive = IWM_FLOPPY_BASE[5] + iwmDriveSelect
+            const settleCycles = iigsDiskBitCellCycles35(settleDrive)
+            iwmAdvance35(settleDrive,
+                iwmFloppySpinning(settleDrive, iwmEnblAsserted()), settleCycles)
+            iwmSettleWriteBurst35(settleCycles)
+        }
         switch (reg) {
             case 0x08: iwmSetEnableSwitch(false); break
             case 0x09: iwmSetEnableSwitch(true); break

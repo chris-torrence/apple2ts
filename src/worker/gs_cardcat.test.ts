@@ -60,11 +60,16 @@ testWithFixtures(DISK_PATH)("Card Cat 1.94 completes its slot scan", () => {
     expect(text).toContain("Apple II Mouse Card")
     expect(text).toContain("5.25 Disk Drive Controller Card")
     expect(text).toContain("Apple II Liron Drive Controller Card")
-    // Slot 5 is media-driven: with no 3.5" disk in the bay the ROM's built-in
-    // SmartPort firmware reports no units. Presenting a Sony mechanism there
-    // shifts GS/OS's ExpressLoad buffer by 498 bytes and breaks the MYCRATE
-    // boot (gs_mycrate), so the empty bay must stay inert.
-    expect(text).toMatch(/5\s+Apple II Liron Drive Controller \(SP:0, no units\)/)
+    // Both slot-5 bays are Sony mechanisms, as on a real IIgs with the external
+    // drive connected (gssquared's IWM2 also builds drives[1][0] and
+    // drives[1][1] up front). The ROM's built-in SmartPort firmware therefore
+    // reports two units. Empty bays advertise an unreadable 800 KB 3.5" disk;
+    // they do not hide the mechanism, because hiding it kept ZZ Copy from
+    // offering drive 2 on INSERT TARGET. This used to shift GS/OS's ExpressLoad
+    // buffer by 498 bytes and break the MYCRATE boot, but the SmartPort unit
+    // count fix (32 units, gs_rom03_reloc.test.ts) removed that failure:
+    // gs_mycrate and gs_rom03_reloc pass with both mechanisms present.
+    expect(text).toMatch(/5\s+Apple II Liron Drive Controller \(SP:2\) 800 KB 3\.5 Disk/)
     // Menu line: the program is alive and waiting for a key.
     expect(text).toContain("[P]rint")
     expect(text).toContain("[Q]uit")

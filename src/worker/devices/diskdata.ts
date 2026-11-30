@@ -1399,7 +1399,16 @@ export const iwmDiskChange35 = (driveIndex: number) => {
 // Status register bit 7 for the currently selected 3.5" drive.
 export const iwmGetSense35 = (driveIndex: number, hdsel: number) => {
   const ds = getDriveStateByIndex(driveIndex)
-  if (!ds.is35) return 0
+  if (!ds.is35) {
+    // No Sony mechanism in this bay: an empty external connector, or media this
+    // bay cannot hold. Every status function reads high, which is the same
+    // "nothing there" answer the 5.25" family gives an empty bay (unblocked
+    // write-protect LED, no disk in place, no drive installed). Answering the
+    // selector table with 0 instead reports a connected, spinning, writable
+    // drive with a disk in it, so a copier polls drive 2 and starts reading a
+    // disk that does not exist.
+    return 1
+  }
   refreshSense35(ds, hdsel)
   return sense35
 }
@@ -1636,8 +1645,43 @@ export const iwmFlushWrites35 = (driveIndex: number) => {
   }
 }
 
+// Finish a byte the LSS still holds on the drive that queued it. Real Sony
+// hardware keeps clocking a queued byte only while its own bay is selected and
+// the guest waits for the handshake to clear before switching bays, so this
+// only matters for a copier switching select right after a store. Without it
+// the remaining bits are clocked into the *other* bay's track (or dropped by
+// the head-snap cap in takePending35), and the field they belonged to no longer
+// decodes - which is exactly what a track-by-track 3.5" copier trips over.
+// Callers must call this before SEL/ENBL/HDSEL change, while the owner still
+// has /ENBL asserted and its spindle turning.
+export const iwmSettleWriteBurst35 = (bitCycles: number) => {
+  const ownerIndex = writeBurstDrive35
+  if (ownerIndex < 0) return
+  const owner = getDriveStateByIndex(ownerIndex)
+  if (!owner?.is35) {
+    writeBurst35 = false
+    writeBurstDrive35 = -1
+    return
+  }
+  if (asyncBitsRemaining35 <= 0 && !asyncBufferValid35) return
+  iwmAdvance35(ownerIndex, owner.enable35 && owner.spindleOn, bitCycles)
+  advanceWrite35(owner, bitCycles, !owner.isWriteProtected)
+  if (asyncBitsRemaining35 <= 0 && !asyncBufferValid35) {
+    writeBurst35 = false
+    writeBurstDrive35 = -1
+  }
+}
+
 const advanceWrite35 = (ds: DriveState, bitCycles: number, record: boolean) => {
   if (bitCycles <= 0 || (ds.trackNbits[ds.quarterTrack] || 0) <= 0) return
+  // The LSS shift register is shared: a byte queued through one bay's data
+  // register belongs to that bay until it is fully clocked out. If the other
+  // bay is selected while bits are still in flight, settle the owner's track
+  // first instead of clocking its bits into the wrong media.
+  if (writeBurstDrive35 >= 0 && writeBurstDrive35 !== ds.index) {
+    iwmSettleWriteBurst35(bitCycles)
+    if (writeBurstDrive35 >= 0 && writeBurstDrive35 !== ds.index) return
+  }
   // The media clock already turned; clock the cells the LSS has not seen yet
   // through the async shift register (takePending35 caps the work at a byte's
   // worth of state and jumps the head over anything older).

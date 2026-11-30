@@ -88,6 +88,26 @@ export const passErrorMsg = (event: ErrorMsg) => {
   doPostMessage(MSG_WORKER.ERRORMSG, event)
 }
 
+if (typeof self !== "undefined" && typeof self.addEventListener === "function") {
+  self.addEventListener("error", (event: ErrorEvent) => {
+    if (isTesting) return
+    const message = event.error instanceof Error
+      ? `${event.error.message}\n${event.error.stack ?? ""}`
+      : String(event.message)
+    console.error(`worker2main: uncaught exception: ${message}`)
+    passErrorMsg({ message, code: 0 })
+  })
+  self.addEventListener("unhandledrejection", (event: Event) => {
+    if (isTesting) return
+    const reason = (event as PromiseRejectionEvent).reason
+    const message = reason instanceof Error
+      ? `${reason.message}\n${reason.stack ?? ""}`
+      : String(reason)
+    console.error(`worker2main: unhandled rejection: ${message}`)
+    passErrorMsg({ message, code: 0 })
+  })
+}
+
 export const passVeraPsgWrite = (event: VeraPsgWrite) => {
   doPostMessage(MSG_WORKER.VERA_PSG_WRITE, event)
 }
