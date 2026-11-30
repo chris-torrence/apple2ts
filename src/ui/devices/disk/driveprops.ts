@@ -1477,23 +1477,78 @@ export const handleSetDiskSwapperFromURLs = async (
   return true
 }
 
+// Chrome only turns a file handle's write permission from "prompt" into
+// "granted" during a user gesture. Calling createWritable() from a timer throws
+// SecurityError "User activation is required to request permission", and the
+// auto-save loop below used to do exactly that every 3 seconds forever when the
+// target image had been opened read-only (the console filled with save errors
+// and nothing was ever written to the host file). Check permission first, and
+// only a Save command -- a real click -- may request it.
+export const requestWritableFilePermission = async (handle: WritableFileHandle, interactive: boolean) => {
+  if ("queryPermission" in handle && typeof handle.queryPermission === "function") {
+    if ((await handle.queryPermission({ mode: "readwrite" })) === "granted") return true
+    if (!interactive) return false
+    try {
+      return (await handle.requestPermission({ mode: "readwrite" })) === "granted"
+    } catch {
+      return false
+    }
+  }
+  if ("requestPermission" in handle && typeof handle.requestPermission === "function") {
+    // Custom (Electron) save handler: it has no user-activation constraint.
+    try {
+      return (await (handle as CustomWritableHandler).requestPermission()).state !== "denied"
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+// One auto-save/hot-reload watcher per drive. Re-preparing a drive (Save As, a
+// drag-and-drop insert, the Electron save handler) used to leave the previous
+// 3-second interval running. The surviving watchers then saw each other's saves
+// as an outside file change, hot-reloaded the disk and sent NEED_BOOT: a machine
+// reboot in a loop, in the middle of a copier streaming writes to the target.
+const writableWatchers = new Map<number, () => void>()
+// Last host-file timestamp we observed or wrote ourselves, per drive. Shared by
+// the watcher and every save command, so a write we made is never mistaken for
+// an outside change (while a save command that ran outside the watcher used to
+// make the watcher reboot the machine).
+const hostWritableTimes = new Map<number, number>()
+
 export const prepWritableFile = async (index: number, writableFileHandle: WritableFileHandle) => {
+  // Replace the watcher this drive already had instead of stacking another one.
+  writableWatchers.get(index)?.()
   logToConsole(`🔄 prepWritableFile: Starting auto-save timer for drive ${index}`)
   // Hot reload compares the file's timestamp with what it was when we loaded (or last saved) it,
   // not with Date.now(). A file dated in the future -- made in another time zone, on a machine with
   // a fast clock, or on a device that stamps its files in UTC -- otherwise always looks newer, and
   // the disk was reloaded and the machine rebooted every 3 seconds.
   let fileTime = 0
-  if ("getFile" in writableFileHandle && typeof writableFileHandle.getFile === "function") {
+  const hasGetFile = "getFile" in writableFileHandle && typeof writableFileHandle.getFile === "function"
+  if (hasGetFile) {
     fileTime = (await writableFileHandle.getFile()).lastModified
   }
+  hostWritableTimes.set(index, fileTime)
+  let permissionWarned = false
   const timer = setInterval(async (index: number) => {
     const dprops = handleGetDriveProps(index)
+    if (!dprops) return
     // Only FileSystemFileHandle supports getFile() for hot reload
-    if ("getFile" in writableFileHandle && typeof writableFileHandle.getFile === "function") {
+    if (hasGetFile) {
       const file = await writableFileHandle.getFile()
-      if (dprops.lastLocalFileWriteTime > 0 && file.lastModified !== fileTime) {
+      const knownTime = hostWritableTimes.get(index) ?? fileTime
+      if (dprops.lastLocalFileWriteTime > 0 && file.lastModified !== knownTime) {
+        // A change we made ourselves is not a hot reload. And never throw away
+        // in-memory writes that have not reached the host file yet: the file on
+        // disk is the older copy in that case.
+        if (dprops.diskHasChanges) {
+          hostWritableTimes.set(index, file.lastModified)
+          return
+        }
         fileTime = file.lastModified
+        hostWritableTimes.set(index, fileTime)
         logToConsole(`🔄 Hot reload detected for drive ${index}`)
         handleSetDiskOrFileFromBuffer(index, await file.arrayBuffer(), file.name, null, writableFileHandle)
         passSetRunMode(RUN_MODE.NEED_BOOT)
@@ -1501,14 +1556,23 @@ export const prepWritableFile = async (index: number, writableFileHandle: Writab
       }
     }
     if (dprops.diskHasChanges && !dprops.motorRunning) {
+      if (!await requestWritableFilePermission(writableFileHandle, false)) {
+        if (!permissionWarned) {
+          permissionWarned = true
+          logToConsole(`⚠️ Drive ${index}: no write permission for the host file; use Save to grant it`)
+        }
+        return
+      }
+      permissionWarned = false
       logToConsole(`💾 Drive ${index} has changes and motor stopped, attempting save...`)
       if (await handleSaveWritableFile(index)) {
         logToConsole(`✅ Save successful for drive ${index}`)
         dprops.diskHasChanges = false
         dprops.lastLocalFileWriteTime = Date.now()
         // Our own save changed the file's timestamp: not a reason to hot reload
-        if ("getFile" in writableFileHandle && typeof writableFileHandle.getFile === "function") {
+        if (hasGetFile) {
           fileTime = (await writableFileHandle.getFile()).lastModified
+          hostWritableTimes.set(index, fileTime)
         }
         
         // Only send FileSystemFileHandle to worker (not custom handlers with functions)
@@ -1523,7 +1587,12 @@ export const prepWritableFile = async (index: number, writableFileHandle: Writab
       }
     }
   }, 3 * 1000, index)
-  return () => clearInterval(timer)
+  const stop = () => {
+    clearInterval(timer)
+    if (writableWatchers.get(index) === stop) writableWatchers.delete(index)
+  }
+  writableWatchers.set(index, stop)
+  return stop
 }
 
 export const resetAllDiskDrives = () => {
@@ -1632,7 +1701,7 @@ export const handleSetDiskFromFile = async (disk: string,
   }
 }
 
-export const handleSaveWritableFile = async (index: number, writableFileHandle: WritableFileHandle|null = null) => {
+export const handleSaveWritableFile = async (index: number, writableFileHandle: WritableFileHandle|null = null, interactive = false) => {
   logToConsole(`💾 handleSaveWritableFile called for drive ${index}`)
   let success = false
 
@@ -1645,6 +1714,13 @@ export const handleSaveWritableFile = async (index: number, writableFileHandle: 
 
   if (writableFileHandle) {
     try {
+      // See requestWritableFilePermission(): createWritable() throws a SecurityError when
+      // the write permission still needs a user activation, which a background
+      // auto-save cannot provide.
+      if (!await requestWritableFilePermission(writableFileHandle, interactive)) {
+        console.warn(`⚠️ Drive ${index}: write permission for the host file is not granted`)
+        return false
+      }
       if (dprops.diskData?.length > 0) {
         updateWozCrc(dprops.diskData)
       }
@@ -1660,6 +1736,11 @@ export const handleSaveWritableFile = async (index: number, writableFileHandle: 
       await writable.close()
       
       success = true
+      // Our own write must not look like an outside change to the hot-reload
+      // watcher, or it reloads the disk and reboots the machine.
+      if ("getFile" in writableFileHandle && typeof writableFileHandle.getFile === "function") {
+        hostWritableTimes.set(index, (await writableFileHandle.getFile()).lastModified)
+      }
       logToConsole("✅ handleSaveWritableFile completed successfully")
     } catch (ex) {
       console.error(`❌ Error saving writable file: ${ex}`)

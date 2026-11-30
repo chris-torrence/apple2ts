@@ -672,7 +672,7 @@ const saveDiskToCloud = async (driveIndex: number, provider: CloudProvider) => {
     blob,
   )
   if (!cloudData) return
-  if (drive.writableFileHandle) await handleSaveWritableFile(driveIndex)
+  if (drive.writableFileHandle) await handleSaveWritableFile(driveIndex, undefined, true)
   passSetDriveProps({
     ...drive,
     cloudData,
@@ -863,7 +863,7 @@ export const insertedDiskItems = (
             if (idx !== getStandbyActiveIndex(driveIndex)) {
               const curDrive = handleGetDriveProps(driveIndex)
               if (curDrive.diskHasChanges && curDrive.writableFileHandle) {
-                await handleSaveWritableFile(driveIndex)
+                await handleSaveWritableFile(driveIndex, undefined, true)
               }
               await swapStandbyDisk(driveIndex, idx, undefined, () => ctx?.displayProps?.updateDisplay?.())
             }
