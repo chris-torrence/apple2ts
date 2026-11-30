@@ -4,7 +4,7 @@
  * Based on the upstream web-a2e implementation.
  */
 
-import { recordRomPc } from "./romtrace"
+import { isRomTraceEnabled, recordRomPc } from "./romtrace"
 
 export enum Status816 {
     C = 0x01, // Carry
@@ -381,7 +381,11 @@ export class CPU65816 implements ICPU {
 
         const opcode = this.fetch8()
 
-        if (!this.dumped) {
+        // Diagnostic crash trace (`?romtrace=1`). This used to run on every
+        // instruction for every user: a template string plus a 100-entry ring
+        // buffer push/shift costs more than the instruction itself and dominated
+        // the IIgs profile. Keep it off the hot path unless tracing is enabled.
+        if (!this.dumped && isRomTraceEnabled()) {
             const tr = `PC=${pb.toString(16).padStart(2, "0")}:${pc.toString(16).padStart(4, "0")} Opcode=${opcode.toString(16).padStart(2, "0")} A=${this.A.toString(16)} X=${this.X.toString(16)} Y=${this.Y.toString(16)} S=${this.S.toString(16)} P=${this.P.toString(16)}`
             this.traceBuffer.push(tr)
             if (this.traceBuffer.length > 100) this.traceBuffer.shift()

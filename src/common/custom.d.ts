@@ -379,6 +379,10 @@ type MachineState = {
   iTempState: number,
   isDebugging: boolean,
   isTracing: boolean,
+  // IIgs border colour ($C034 low nibble) sampled per video cycle for the 70 rows
+  // that carry the border around an SHR field, one nibble per sample, 65 samples
+  // per row. See memory.ts's noteBorderColorWrite().
+  border?: Uint8Array,
   lores: Uint8Array,
   machineName: MACHINE_NAME,
   memoryDump: Uint8Array<ArrayBuffer>,  // use ArrayBuffer so it is assignable to BlobPart/BufferSource
@@ -388,6 +392,9 @@ type MachineState = {
   s6502: STATE6502,
   showDebugTab: boolean,
   shr?: Uint8Array,
+  // Per-row picture source of the sealed SHR refresh: 1 = VGC SHR scanner,
+  // 0 = Mega II IIe scanner (a IIgs raster program can mix the two per line).
+  shrRowMode?: Uint8Array,
   slotConfig: SlotConfig,
   softSwitches: import("../worker/softswitches").SoftSwitchStates,
   speedMode: number,

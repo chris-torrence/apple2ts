@@ -1,4 +1,4 @@
-// Explicit machine-family profiles.
+﻿// Explicit machine-family profiles.
 //
 // The emulator supports two hardware families. The classic family is the
 // software-compatible Apple II+ / IIe board; the GS family is the 65816 machine
@@ -150,16 +150,19 @@ const CLASSIC_SPEED: ProfileSpeed = {
   ],
 }
 
+// The GS speed table names the clock classes gssquared's ladder models
+// (Docs/DevelopLog.md: "2.8 (normal), 7.1 (basic ZIP), 14.3 (ZipGS Supra)").
+// These are CPU clock multipliers, not accelerator-card hardware.
 const GS_SPEED: ProfileSpeed = {
   refreshTime: 16.6881,
   defaultMode: 1,
   options: [
     {mode: -2, cyclesPerRefresh: 1703, labelKey: "retroControl.snail", mcpLabel: "0.1 MHz (Snail)"},
     {mode: -1, cyclesPerRefresh: 8515, labelKey: "retroControl.slow", mcpLabel: "0.5 MHz (Slow)"},
-    {mode: 0, cyclesPerRefresh: 17030, label: "1.02 MHz", mcpLabel: "1.02 MHz (Normal)"},
-    {mode: 1, cyclesPerRefresh: 46727, label: "2.8 MHz", mcpLabel: "2.8 MHz"},
-    {mode: 2, cyclesPerRefresh: 118486, label: "7.1 MHz", mcpLabel: "7.1 MHz"},
-    {mode: 3, cyclesPerRefresh: 238640, label: "14.3 MHz", mcpLabel: "14.3 MHz (Fast)"},
+    {mode: 0, cyclesPerRefresh: 17030, label: "1.02 MHz (Normal IIe)", mcpLabel: "1.02 MHz (Normal IIe)"},
+    {mode: 1, cyclesPerRefresh: 46727, label: "2.8 MHz (Normal GS)", mcpLabel: "2.8 MHz (Normal GS)"},
+    {mode: 2, cyclesPerRefresh: 118486, label: "7.1 MHz (Zip GS basic)", mcpLabel: "7.1 MHz (Zip GS basic)"},
+    {mode: 3, cyclesPerRefresh: 238640, label: "14.3 MHz (Zip GSX Supra)", mcpLabel: "14.3 MHz (Zip GSX Supra)"},
     {mode: 4, cyclesPerRefresh: 408720, labelKey: "retroControl.warp", mcpLabel: "Ludicrous"},
   ],
 }

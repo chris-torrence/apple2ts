@@ -18,11 +18,20 @@ import {
   clearSlot,
   setFloatingBus,
   setSlotIOCallback,
+  beginShrFrame,
+  captureShrBeamLine,
+  getShrCompletedDisplay,
+  getShrRowMode,
+  isIigsShrFrameActive,
+  megaIIAux,
+  resetShrBeamFrame,
+  getBorderDisplay,
+  noteBorderColorWrite,
 } from "./memory"
 import { hiresLineToAddress, RamWorksMemoryStart } from "../common/utility"
 import { setIsTesting } from "./worker2main"
 import { getApple2State, restoreApple2State } from "./save_restore_worker"
-import { SWITCHES } from "./softswitches"
+import { resetSoftSwitches, SWITCHES } from "./softswitches"
 import { setKeyboardState } from "./devices/keyboard"
 import { createMemoryPredicateMatcher, findMemory, getMemoryView } from "./memory_view"
 
@@ -1241,6 +1250,182 @@ test("an empty slot's $C0n0 I/O returns the floating bus on the Apple II+", () =
     expect(memGet(0xC0B6)).toBe(0x42)
   } finally {
     clearSlot(3)
+    doSetRom("APPLE2EE")
+    memoryReset()
+  }
+})
+
+// The IIgs VGC hands each scanline to either the SHR generator or the Mega II one,
+// so a raster program can drop $C029 bit 7 for the tail of a field: the XMAS Demo
+// does exactly that to show its classic-text scroller under the SHR logo. The seal
+// at the refresh boundary has to run for such a field too - if it does not, the UI
+// keeps re-posting a single frozen refresh and everything that moves inside the
+// picture (snow, stars, the scrolling marquee, a mouse-selected band) stands still.
+const SHR_BEAM_LINES = 192
+
+const fillShrWindow = (value: number) => {
+  for (let i = 0; i < 0x8000; i++) megaIIAux[0x2000 + i] = value
+}
+
+test("a IIgs refresh whose tail is IIe scanlines is still sealed for display", () => {
+  setIsTesting()
+  memoryReset()
+  resetSoftSwitches()
+  doSetRom("APPLE2GS")
+  try {
+    resetShrBeamFrame()
+    fillShrWindow(0xAA)
+    SWITCHES.NEWVIDEO.isSet = true
+    for (let line = 0; line < SHR_BEAM_LINES - 1; line++) captureShrBeamLine(line)
+    // $C029 bit 7 goes away under the logo: the last scanlines are the Mega II's.
+    SWITCHES.NEWVIDEO.isSet = false
+    captureShrBeamLine(SHR_BEAM_LINES - 1)
+    // Anything written now is live memory, not what the beam drew this refresh.
+    fillShrWindow(0x55)
+    beginShrFrame()
+
+    expect(isIigsShrFrameActive()).toBe(true)
+    // The display is the sealed picture, not the live window.
+    expect(getShrCompletedDisplay()[0]).toBe(0xAA)
+    // 200 rows, of which the last two were drawn by the IIe scanner.
+    const rowMode = getShrRowMode()
+    expect(rowMode.length).toBe(200)
+    expect(rowMode.subarray(0, 198).every((v) => v === 1)).toBe(true)
+    expect(rowMode[198]).toBe(0)
+    expect(rowMode[199]).toBe(0)
+  } finally {
+    SWITCHES.NEWVIDEO.isSet = false
+    resetShrBeamFrame()
+    doSetRom("APPLE2EE")
+    memoryReset()
+  }
+})
+
+test("a IIgs refresh with no SHR scanlines puts the IIe picture back on screen", () => {
+  setIsTesting()
+  memoryReset()
+  resetSoftSwitches()
+  doSetRom("APPLE2GS")
+  try {
+    resetShrBeamFrame()
+    fillShrWindow(0xAA)
+    SWITCHES.NEWVIDEO.isSet = true
+    for (let line = 0; line < SHR_BEAM_LINES; line++) captureShrBeamLine(line)
+    beginShrFrame()
+    expect(isIigsShrFrameActive()).toBe(true)
+
+    // A refresh with no SHR scanlines at all (the demo's setup pass): the picture
+    // is the Mega II one, so the previous SHR frame must not stay on screen.
+    SWITCHES.NEWVIDEO.isSet = false
+    for (let line = 0; line < SHR_BEAM_LINES; line++) captureShrBeamLine(line)
+    fillShrWindow(0x55)
+    beginShrFrame()
+
+    expect(isIigsShrFrameActive()).toBe(false)
+    expect(getShrCompletedDisplay()[0]).toBe(0x55)
+  } finally {
+    SWITCHES.NEWVIDEO.isSet = false
+    resetShrBeamFrame()
+    doSetRom("APPLE2EE")
+    memoryReset()
+  }
+})
+
+// The IIgs border is not a decoration: $C034's low nibble is the border colour and
+// a raster program paints it by writing that register at dot-timed positions while
+// the beam is in the rows after the picture. The XMAS Demo draws its menu marquee
+// there (~300 stores per refresh across the bottom border rows), so the capture has
+// to keep the colour that is on the wire for every video cycle of those rows and
+// hand the completed refresh to the renderer at the boundary - if it does not, the
+// marquee is invisible no matter what the guest draws.
+const BORDER_SAMPLES_PER_ROW = 65
+
+test("a IIgs border refresh keeps the $C034 colour written at each beam position", () => {
+  setIsTesting()
+  memoryReset()
+  resetSoftSwitches()
+  doSetRom("APPLE2GS")
+  try {
+    resetShrBeamFrame()
+    // Paint 0x0F from video cycle 200 to 260 (the demo's band starts in the first
+    // bottom-border row at three-cycles-per-write spacing), then black again.
+    noteBorderColorWrite(0x0f, 200)
+    noteBorderColorWrite(0x00, 260)
+    // Nothing is handed to the renderer while the refresh is still being scanned.
+    expect(getBorderDisplay().every((v) => v === 0)).toBe(true)
+
+    // The video refresh boundary seals the refresh that just ended.
+    beginShrFrame()
+    const display = getBorderDisplay()
+    expect(display.length).toBe(262 * BORDER_SAMPLES_PER_ROW)
+    expect(display[199]).toBe(0x00)
+    expect(display[200]).toBe(0x0f)
+    expect(display[259]).toBe(0x0f)
+    expect(display[260]).toBe(0x00)
+    // The colour ran to the end of the sealed refresh, not just to the last write.
+    expect(display[display.length - 1]).toBe(0x00)
+  } finally {
+    resetShrBeamFrame()
+    doSetRom("APPLE2EE")
+    memoryReset()
+  }
+})
+
+test("a IIgs border refresh starts already carrying the colour left on the wire", () => {
+  setIsTesting()
+  memoryReset()
+  resetSoftSwitches()
+  doSetRom("APPLE2GS")
+  try {
+    resetShrBeamFrame()
+    // Set a colour late in one refresh, then never change it: the colour runs to
+    // the end of that refresh and the next one starts already carrying it (the
+    // register did not reset), which is what a demo relying on a painted border
+    // sees. Sealing the second refresh shows it carried across the boundary.
+    noteBorderColorWrite(0x0c, 1000)
+    beginShrFrame()
+    noteBorderColorWrite(0x0c, 10)
+    beginShrFrame()
+    expect(getBorderDisplay().every((v) => v === 0x0c)).toBe(true)
+  } finally {
+    resetShrBeamFrame()
+    doSetRom("APPLE2EE")
+    memoryReset()
+  }
+})
+
+// The X-MAS Demo's split-demo card paints its bottom-border bars from a routine
+// whose first write of a refresh is not always behind its last write of the
+// previous one (the bar row moves with the animation), so the old "a backward
+// write is a refresh boundary" rule republished the previous picture on those
+// refreshes: the five thin red bars held a frame and then jumped, which reads as
+// flicker at every CPU speed. Sealing at the refresh boundary publishes every
+// refresh exactly once, whatever order the writes came in.
+test("a IIgs border refresh is published at the refresh boundary even when its first write is ahead of the previous refresh's last write", () => {
+  setIsTesting()
+  memoryReset()
+  resetSoftSwitches()
+  doSetRom("APPLE2GS")
+  try {
+    resetShrBeamFrame()
+    // Refresh 1: one red band cell at scan 300.
+    noteBorderColorWrite(0x01, 300)
+    noteBorderColorWrite(0x00, 400)
+    beginShrFrame()
+    expect(getBorderDisplay()[300]).toBe(0x01)
+    expect(getBorderDisplay()[450]).toBe(0x00)
+    // Refresh 2: the band moved forward (500 is ahead of refresh 1's last write).
+    noteBorderColorWrite(0x01, 500)
+    noteBorderColorWrite(0x00, 600)
+    beginShrFrame()
+    const display = getBorderDisplay()
+    expect(display[300]).toBe(0x00)
+    expect(display[499]).toBe(0x00)
+    expect(display[500]).toBe(0x01)
+    expect(display[599]).toBe(0x01)
+    expect(display[600]).toBe(0x00)
+  } finally {
+    resetShrBeamFrame()
     doSetRom("APPLE2EE")
     memoryReset()
   }

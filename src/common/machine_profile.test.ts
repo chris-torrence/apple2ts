@@ -1,4 +1,4 @@
-import {
+﻿import {
   ALL_MACHINE_NAMES,
   CLASSIC_PROFILE,
   GS_PROFILE,
@@ -97,8 +97,10 @@ describe("machine profiles", () => {
     expect(getProfileCyclesPerRefresh(GS_PROFILE, 2)).toBe(118486)
     expect(getProfileDefaultSpeedMode(CLASSIC_PROFILE)).toBe(0)
     expect(getProfileDefaultSpeedMode(GS_PROFILE)).toBe(1)
-    expect(gs.find(o => o.mode === 0)?.label).toBe("1.02 MHz")
-    expect(gs.find(o => o.mode === 1)?.label).toBe("2.8 MHz")
+    expect(gs.find(o => o.mode === 0)?.label).toBe("1.02 MHz (Normal IIe)")
+    expect(gs.find(o => o.mode === 1)?.label).toBe("2.8 MHz (Normal GS)")
+    expect(gs.find(o => o.mode === 2)?.label).toBe("7.1 MHz (Zip GS basic)")
+    expect(gs.find(o => o.mode === 3)?.label).toBe("14.3 MHz (Zip GSX Supra)")
   })
 
   test("boot and disk bays are explicit per profile", () => {

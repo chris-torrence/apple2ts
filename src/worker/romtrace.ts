@@ -66,6 +66,9 @@ const isExpectedBank = (bank: number) => bank === 0x00 || bank >= 0xd0
 
 export const setRomTraceEnabled = (value: boolean) => { enabled = value }
 
+// Hot-path callers must check this instead of paying for diagnostics unconditionally.
+export const isRomTraceEnabled = () => enabled
+
 export const setRomTraceWatch = (pcs: number[], ranges: number[] = []) => {
   WATCH_PCS.length = 0
   for (const p of pcs) WATCH_PCS.push(p >>> 0)

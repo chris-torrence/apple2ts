@@ -16,6 +16,7 @@ import {
   subscribeAudioStatus,
 } from "../devices/audio/speaker"
 import { SpeedDropdown } from "./speeddropdown"
+import IigsDeskButton from "./iigsdeskbutton"
 import { getLowercaseMode, getTheme, getUIStateBoolean, isGameMode } from "../ui_settings"
 import { useTranslation } from "../../i18n/useTranslation"
 import LinkBuilder from "./linkbuilder"
@@ -109,6 +110,8 @@ const ConfigButtons = (props: DisplayProps) => {
       onClick={openRetroControlPanel}>
       <FontAwesomeIcon icon={faWindowMaximizeOutline} />
     </button>
+
+    <IigsDeskButton />
 
   </div>
 }

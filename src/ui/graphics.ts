@@ -2,7 +2,9 @@ import { handleGetAltCharSet, handleGetTextPage,
   handleGetLores, handleGetHires, handleGetNoDelayMode, passSetSoftSwitches,
   handleGetMachineName,
   handleGetShr,
+  handleGetShrRowMode,
   handleGetVidhdActive,
+  handleGetBorder,
   handleGetSoftSwitches } from "./main2worker"
 import { convertTextPageValueToASCII, COLOR_MODE, TEST_GRAPHICS, hiresLineToAddress, toHex, MONITOR_MODE } from "../common/utility"
 import { convertColorsToRGBA, getHiresColors, getHiresGreen } from "./graphicshgr"
@@ -586,6 +588,174 @@ const drawImage = (ctx: CanvasRenderingContext2D,
   }
 }
 
+// The IIgs border is not decoration: $C034's low nibble is the border colour and
+// software paints it by writing that register at dot-timed positions while the
+// beam is inside the border rows, so a demo's marquee only exists in those
+// samples. The worker hands over one nibble per video cycle for the 70 rows that
+// carry the border (bottom 21, blanking, top 19), and this maps them the way
+// gssquared's VPP does: a 53-column texture where columns 0-6 are the right
+// border (hcount 0-6), 7-12 the left (hcount 19-24) and 13-52 the centre
+// (hcount 25-64, the 640-pixel SHR window). The XMAS Demo's menu marquee is
+// ~300 dot-timed $C034 stores in the bottom rows; without this it is invisible.
+const IIGS_BORDER_COLUMNS = 53
+const IIGS_BORDER_BOTTOM_ROWS = 21
+const IIGS_BORDER_TOP_ROWS = 19
+const IIGS_BORDER_BAND_ROWS = IIGS_BORDER_BOTTOM_ROWS + IIGS_BORDER_TOP_ROWS
+// The picture rows carry border colour in their left/right margins as well, so the
+// texture also holds the 192 visible rows: the worker's raster rows 70-261.
+const IIGS_BORDER_SIDE_ROWS = 192
+const IIGS_BORDER_SIDE_START = 70
+const IIGS_BORDER_TEXTURE_HEIGHT = IIGS_BORDER_BAND_ROWS + IIGS_BORDER_SIDE_ROWS
+const IIGS_BORDER_RIGHT_COLUMNS = 7
+const IIGS_BORDER_LEFT_COLUMNS = 6
+// apple2ts' refresh starts inside VBL, so its rows 1-21 and 51-69 are the
+// bottom and top border rows (gssquared's border texture rows 193-213, 243-261).
+const IIGS_BORDER_BOTTOM_START = 1
+const IIGS_BORDER_TOP_START = 51
+const IIGS_BORDER_RASTER_ROWS = 262
+const IIGS_BORDER_CYCLES = 65 // video cycles per raster line
+// gssquared's border geometry around the 640x200 SHR window. One border row is one
+// video line, so on screen it is exactly as tall as one SHR line - two rows of the
+// 640x400 canvas. The bottom band starts on picture line 192: the demo drops SHR
+// there, so those last picture lines really are border colour, and drawing the band
+// immediately under the window (half-height, 8 lines too low) squashes the marquee.
+const IIGS_SHR_LINES = 200
+const IIGS_BORDER_BOTTOM_PICTURE_LINE = 192
+const IIGS_BORDER_SOURCE_WIDTH = 640
+const IIGS_BORDER_LEFT_WIDTH = 48
+const IIGS_BORDER_RIGHT_WIDTH = 56
+
+const iigsBorderCanvas = document.createElement("canvas")
+iigsBorderCanvas.width = IIGS_BORDER_COLUMNS
+iigsBorderCanvas.height = IIGS_BORDER_TEXTURE_HEIGHT
+
+// Column c of the border texture samples hcount c for the right border and
+// hcount c + 12 everywhere else (7 -> 19 is where the left border starts).
+export const iigsBorderCycle = (column: number): number =>
+  column < IIGS_BORDER_RIGHT_COLUMNS ? column : column + 12
+
+// Row r of the texture is raster line 1 + r for the bottom border, 51 + (r - 21)
+// for the top one, and the visible picture rows for the side borders.
+export const iigsBorderRasterLine = (row: number): number =>
+  row < IIGS_BORDER_BOTTOM_ROWS
+    ? IIGS_BORDER_BOTTOM_START + row
+    : row < IIGS_BORDER_BAND_ROWS
+      ? IIGS_BORDER_TOP_START + (row - IIGS_BORDER_BOTTOM_ROWS)
+      : IIGS_BORDER_SIDE_START + (row - IIGS_BORDER_BAND_ROWS)
+
+// Where the bands go on screen, in pixels from the top of the 640x200 window.
+// gssquared's VPP puts the bottom band's raster lines 193-213 on picture lines
+// 192-212 and the 19 top-border rows on -19..-1, which is why the marquee reaches
+// into the last picture lines instead of starting under them.
+export const iigsBorderLayout = (imgHeight: number) => {
+  const rowHeight = imgHeight / IIGS_SHR_LINES
+  return {
+    rowHeight,
+    bottomTop: IIGS_BORDER_BOTTOM_PICTURE_LINE * rowHeight,
+    topTop: -IIGS_BORDER_TOP_ROWS * rowHeight,
+  }
+}
+
+export type IigsBorderTexture = {
+  pixels: Uint8ClampedArray
+  bottomPainted: boolean
+  topPainted: boolean
+  sidePainted: boolean
+}
+
+// Turn the worker's per-video-cycle border samples into the RGBA texture. Exported
+// so the mapping can be checked without a canvas: a row or column off by one would
+// put the marquee in the wrong place, which looks exactly like "no marquee".
+export const buildIigsBorderTexture = (border: Uint8Array): IigsBorderTexture | null => {
+  if (border.length < IIGS_BORDER_RASTER_ROWS * IIGS_BORDER_CYCLES) return null
+  const pixels = new Uint8ClampedArray(IIGS_BORDER_COLUMNS * IIGS_BORDER_TEXTURE_HEIGHT * 4)
+  let bottomPainted = false
+  let topPainted = false
+  let sidePainted = false
+  for (let row = 0; row < IIGS_BORDER_TEXTURE_HEIGHT; row++) {
+    const rasterLine = iigsBorderRasterLine(row)
+    const base = rasterLine * IIGS_BORDER_CYCLES
+    // The seven dots of the right margin are emitted after the line's last active dot,
+    // still carrying whatever colour the register was left with, so the sample for all
+    // seven of them is the last cycle of this same line. Reading the leading cycles of
+    // the NEXT line instead picked up the write that belongs to that next line: on the
+    // X-MAS split demo's raster bars the right edge blinked at every refresh (visible
+    // at 1 MHz, a one-line step at the default IIgs clock) while the rest of the row
+    // held still.
+    const rightSource = base + IIGS_BORDER_CYCLES - 1
+    for (let column = 0; column < IIGS_BORDER_COLUMNS; column++) {
+      const nibble = column < IIGS_BORDER_RIGHT_COLUMNS
+        ? border[rightSource] & 0x0f
+        : border[base + iigsBorderCycle(column)] & 0x0f
+      if (nibble) {
+        if (row < IIGS_BORDER_BOTTOM_ROWS) bottomPainted = true
+        else if (row < IIGS_BORDER_BAND_ROWS) topPainted = true
+        // Only the side columns are border: the centre columns of a picture row
+        // are the picture itself and must not make the skin's margins get painted.
+        else if (column < IIGS_BORDER_RIGHT_COLUMNS || column >= IIGS_BORDER_RIGHT_COLUMNS + IIGS_BORDER_LEFT_COLUMNS) {
+          sidePainted = true
+        }
+      }
+      const [red, green, blue] = loresColors[nibble]
+      const index = (row * IIGS_BORDER_COLUMNS + column) * 4
+      pixels[index] = red
+      pixels[index + 1] = green
+      pixels[index + 2] = blue
+      pixels[index + 3] = 255
+    }
+  }
+  return { pixels, bottomPainted, topPainted, sidePainted }
+}
+
+const drawIigsBorder = (ctx: CanvasRenderingContext2D, width: number, height: number) => {
+  const texture = buildIigsBorderTexture(handleGetBorder())
+  // A border band of pure colour 0 is just black, so leave the skin alone unless
+  // something actually painted these rows - most IIgs software never touches $C034.
+  if (!texture || (!texture.bottomPainted && !texture.topPainted && !texture.sidePainted)) return
+  const borderContext = iigsBorderCanvas.getContext("2d")
+  if (!borderContext) return
+  const image = borderContext.createImageData(IIGS_BORDER_COLUMNS, IIGS_BORDER_TEXTURE_HEIGHT)
+  image.data.set(texture.pixels)
+  borderContext.putImageData(image, 0, 0)
+
+  const xmarginPx = xmargin * width
+  const ymarginPx = ymargin * height
+  const imgWidth = Math.floor(width * (1 - 2 * xmargin))
+  const imgHeight = Math.floor(height * (1 - 2 * ymargin))
+  const scale = imgWidth / IIGS_BORDER_SOURCE_WIDTH
+  const { rowHeight, bottomTop, topTop } = iigsBorderLayout(imgHeight)
+  const leftWidth = IIGS_BORDER_LEFT_WIDTH * scale
+  const rightWidth = IIGS_BORDER_RIGHT_WIDTH * scale
+  ctx.imageSmoothingEnabled = false
+  const strip = (sourceY: number, sourceRows: number, top: number) => {
+    const stripHeight = sourceRows * rowHeight
+    ctx.drawImage(iigsBorderCanvas, IIGS_BORDER_RIGHT_COLUMNS, sourceY,
+      IIGS_BORDER_LEFT_COLUMNS, sourceRows,
+      xmarginPx - leftWidth, top, leftWidth, stripHeight)
+    ctx.drawImage(iigsBorderCanvas, IIGS_BORDER_RIGHT_COLUMNS + IIGS_BORDER_LEFT_COLUMNS, sourceY,
+      IIGS_BORDER_COLUMNS - IIGS_BORDER_RIGHT_COLUMNS - IIGS_BORDER_LEFT_COLUMNS, sourceRows,
+      xmarginPx, top, imgWidth, stripHeight)
+    ctx.drawImage(iigsBorderCanvas, 0, sourceY,
+      IIGS_BORDER_RIGHT_COLUMNS, sourceRows,
+      xmarginPx + imgWidth, top, rightWidth, stripHeight)
+  }
+  // The scan runs bottom border, blanking, top border, then the picture, so the
+  // bottom band sits on the window's last lines and the top band just above it.
+  if (texture.bottomPainted) strip(0, IIGS_BORDER_BOTTOM_ROWS, ymarginPx + bottomTop)
+  if (texture.topPainted) {
+    strip(IIGS_BORDER_BAND_ROWS - IIGS_BORDER_TOP_ROWS, IIGS_BORDER_TOP_ROWS, ymarginPx + topTop)
+  }
+  if (texture.sidePainted) {
+    const sideHeight = IIGS_BORDER_SIDE_ROWS * rowHeight
+    ctx.drawImage(iigsBorderCanvas, IIGS_BORDER_RIGHT_COLUMNS, IIGS_BORDER_BAND_ROWS,
+      IIGS_BORDER_LEFT_COLUMNS, IIGS_BORDER_SIDE_ROWS,
+      xmarginPx - leftWidth, ymarginPx, leftWidth, sideHeight)
+    ctx.drawImage(iigsBorderCanvas, 0, IIGS_BORDER_BAND_ROWS,
+      IIGS_BORDER_RIGHT_COLUMNS, IIGS_BORDER_SIDE_ROWS,
+      xmarginPx + imgWidth, ymarginPx, rightWidth, sideHeight)
+  }
+}
+
 // For the ghosting effect
 let ghostFrame: ImageData | null = null
 
@@ -856,8 +1026,80 @@ const FILLMODE_INIT = [
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf,
 ]
 
+// The VGC's scanner hands each scanline to either the SHR generator or the Mega II
+// one, so a IIgs raster program can mix the two modes inside a single field. The
+// XMAS Demo does exactly that: it drops $C029 bit 7 under the logo so its
+// high-ASCII scrolling message appears as classic 40-column text while the rest of
+// the screen stays SHR. The worker latches which rows SHR actually drew; this
+// paints the others from the IIe text page in the same 640x400 space the SHR
+// picture uses (40 columns x 24 lines of 16 x 16.67 pixels).
+const drawIieTextRows = (hiddenContext: CanvasRenderingContext2D, colorMode: COLOR_MODE,
+  backgroundCss?: string | null, foreground?: string | null) => {
+  const rowMode = handleGetShrRowMode()
+  if (!rowMode || rowMode.length < SHR_SOURCE_HEIGHT) return
+  let hasIieRow = false
+  for (let y = 0; y < SHR_SOURCE_HEIGHT; y++) {
+    if (!rowMode[y]) { hasIieRow = true; break }
+  }
+  if (!hasIieRow) return
+  const textPage = handleGetTextPage()
+  if (textPage.length === 0 || textPage instanceof Uint16Array) return
+
+  const switches = handleGetSoftSwitches()
+  // Video-7 RGB text keeps its colours in the second half of each line; that is a
+  // legacy-only path and not worth half-implementing in a 640x400 band.
+  if (switches.DHIRES && !switches.COLUMN80 && switches.STORE80) return
+
+  const nchars = (textPage.length === 320 || textPage.length === 1920) ? 80 : 40
+  const traits = getMachineTraits(handleGetMachineName())
+  const isAltCharSet = traits.hasAltCharSet && handleGetAltCharSet()
+  const hasMouseText = traits.hasMouseText
+  const hasLowerCase = nchars === 80 || traits.hasLowerCase
+  const useApple2PlusMap = nchars !== 80 && traits.usesApple2PlusMap
+  const colorFill = foreground ??
+    ["#FFFFFF", "#FFFFFF", TEXT_GREEN, TEXT_AMBER, TEXT_WHITE, TEXT_WHITE][colorMode]
+  const background = backgroundCss ?? "#000000"
+  const cellW = SHR_WIDTH / nchars
+  const cellH = SHR_HEIGHT / 24
+  const doFlashCycle = (Math.trunc(frameCount / 15) % 2) === 0
+  hiddenContext.font = `${cellH}px ${nchars === 80 ? "PRNumber3" : "PrintChar21"}`
+  for (let j = 0; j < 24; j++) {
+    const y0 = Math.floor((j * SHR_SOURCE_HEIGHT) / 24)
+    const y1 = Math.floor(((j + 1) * SHR_SOURCE_HEIGHT) / 24) - 1
+    let lo = -1
+    let hi = -1
+    for (let y = y0; y <= y1; y++) {
+      if (!rowMode[y]) { if (lo < 0) lo = y; hi = y }
+    }
+    if (lo < 0) continue
+    hiddenContext.save()
+    hiddenContext.beginPath()
+    hiddenContext.rect(0, lo * 2, SHR_WIDTH, (hi - lo + 1) * 2)
+    hiddenContext.clip()
+    hiddenContext.fillStyle = background
+    hiddenContext.fillRect(0, j * cellH, SHR_WIDTH, cellH)
+    for (let i = 0; i < nchars; i++) {
+      const value = textPage[j * nchars + i] ?? 0x20
+      let doInverse = value <= 63
+      if (isAltCharSet) {
+        doInverse = hasMouseText ? ((value <= 63) || (value >= 96 && value <= 127)) : (value <= 127)
+      }
+      const glyph = convertTextPageValueToASCII(
+        value, isAltCharSet, hasMouseText, hasLowerCase, useApple2PlusMap
+      )
+      const inverted = doInverse || colorMode === COLOR_MODE.INVERSEBLACKANDWHITE ||
+        (value < 128 && !isAltCharSet && doFlashCycle)
+      hiddenContext.fillStyle = colorFill
+      if (inverted) hiddenContext.fillRect(i * cellW, j * cellH, cellW, cellH)
+      hiddenContext.fillStyle = inverted ? background : colorFill
+      hiddenContext.fillText(glyph, i * cellW, (j + 1) * cellH - 2)
+    }
+    hiddenContext.restore()
+  }
+}
+
 const processSuperHiRes = (hiddenContext: CanvasRenderingContext2D, colorMode: COLOR_MODE,
-  backgroundCss?: string | null): boolean => {
+  backgroundCss?: string | null, foreground?: string | null): boolean => {
   const shrData = handleGetShr()
   if (shrData.length < 0x8000) return false
 
@@ -988,6 +1230,9 @@ const processSuperHiRes = (hiddenContext: CanvasRenderingContext2D, colorMode: C
 
     const imageData = new ImageData(shrRgbaBuffer, outWidth, outHeight)
     hiddenContext.putImageData(imageData, 0, 0)
+    // Rows the VGC handed to the Mega II scanner are not in the SHR window, so
+    // they come from the IIe text page on top of the SHR picture.
+    drawIieTextRows(hiddenContext, colorMode, backgroundCss, foreground)
     return true
 }
 
@@ -1132,7 +1377,7 @@ export const ProcessDisplay = (ctx: CanvasRenderingContext2D,
   let didDraw = false
   let drewShr = false
   if (isVidhdActive) {
-    didDraw = drewShr = processSuperHiRes(hiddenContext, colorMode, effectBackground)
+    didDraw = drewShr = processSuperHiRes(hiddenContext, colorMode, effectBackground, foreground)
   }
   if (effectBackground && !drewShr) {
     const hiddenData = hiddenContext.getImageData(0, 0, hiddenWidth, hiddenHeight)
@@ -1149,6 +1394,15 @@ export const ProcessDisplay = (ctx: CanvasRenderingContext2D,
   } else {
     if (didDraw) {
       drawImage(ctx, hiddenContext, width, height)
+      // The border is part of the IIgs raster, and the demo under test paints its
+      // menu marquee into it, so it has to be drawn around the SHR picture. It is
+      // drawn even when this frame did not draw SHR: the border comes from the
+      // $C034 samples alone, and a raster program that drops SHR for part of the
+      // field (the X-MAS Demo's marquee does) would otherwise lose its whole
+      // bottom band for those frames - the painted bars blink while the picture
+      // keeps moving. buildIigsBorderTexture() returns null when nothing painted,
+      // so a machine that never touches $C034 still draws nothing here.
+      drawIigsBorder(ctx, width, height)
     }
     // The hidden canvas was causing overlay issues with the text page.
     // So instead, draw the graphics first and then overlay the text chars.
