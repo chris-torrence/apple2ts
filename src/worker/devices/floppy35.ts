@@ -290,13 +290,23 @@ export const decodeFloppy35Track = (
   let window = 0
   let pos = 0
   let pending: { track: number, sector: number, side: number } | null = null
-  while (pos < nbits) {
+  // The address field and its data field are adjacent in rotational order, but
+  // on the physical media the track is a ring: a sector whose address field
+  // sits at the tail of the track has its data field wrapped to the very start
+  // of the track. Scan past the end (bit positions wrap in trackBit) so those
+  // fields still pair up; only address fields that begin inside the first lap
+  // are recorded, so nothing is decoded twice.
+  const wrapScanBits = 8 + 703 * 8 + 256
+  while (pos < nbits + wrapScanBits) {
     window = ((window << 1) | trackBit(stream, start, nbits, pos)) & 0xFFFFFF
     pos++
     if (window === 0xD5AA96) {
+      // Only the first lap records address fields: past the end they repeat and
+      // would duplicate sectors.
+      const addressStarted = pos - 24 < nbits
       const bytes = [0, 1, 2, 3, 4].map(i =>
         INV_DISK_BYTES_62[trackByte(stream, start, nbits, pos + i * 8)])
-      if (bytes.every(v => v >= 0)) {
+      if (addressStarted && bytes.every(v => v >= 0)) {
         const [lowTrack, sector, sideAndTrack, format, checksum] = bytes
         // The address field's format byte is 0x22 on real 3.5" media and 0x24
         // in the ProDOS 8 "62-524" layout our encoder writes; both carry the
