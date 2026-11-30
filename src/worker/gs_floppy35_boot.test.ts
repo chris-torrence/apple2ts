@@ -1,6 +1,6 @@
 import { testWithFixtures } from "../test/fixture_test"
 import { doSetMachineName, doSetRunMode, resetCpuSpeedForTesting } from "./motherboard"
-import { getShr, getTextPageAsString } from "./memory"
+import { getShr, getTextPageAsString, setIigsRomVersion } from "./memory"
 import {
   doSetEmuDriveNewData,
   getDriveBitstreamByIndex,
@@ -27,10 +27,15 @@ const FRAMES = Number(process.env.GS_FLOPPY35_BOOT_FRAMES || 4200)
 const SHR_SCB_OFFSET = 0x7D00
 const IMAGE_OFFSET = 64 // 2MG header
 
-testWithFixtures(DISK_PATH)("SystemDisk boots from slot 5 and leaves the 3.5\" media intact", () => {
+// The same boot on both ROM versions. The $110A Finder failure this branch fixed
+// was ROM 03 only, and it depended on how many 3.5" mechanisms the slot-5
+// firmware advertises (both slot-5 bays are Sony mechanisms now, as in
+// gssquared), so the desktop has to come up on ROM 03 as well.
+const bootGsosFromSlot5 = (rom: "01" | "03") => {
   jest.useFakeTimers()
   setIsTesting()
   try {
+    setIigsRomVersion(rom)
     doSetMachineName("APPLE2GS")
     const data = new Uint8Array(fs.readFileSync(DISK_PATH))
     expect(doSetEmuDriveNewData({
@@ -114,7 +119,14 @@ testWithFixtures(DISK_PATH)("SystemDisk boots from slot 5 and leaves the 3.5\" m
     resetCpuSpeedForTesting()
     jest.useRealTimers()
   }
-}, 900000)
+}
+
+testWithFixtures(DISK_PATH)(
+  "SystemDisk boots from slot 5 and leaves the 3.5\" media intact (ROM 01)",
+  () => bootGsosFromSlot5("01"), 900000)
+testWithFixtures(DISK_PATH)(
+  "SystemDisk boots from slot 5 to the Finder on ROM 03 (two 3.5\" mechanisms)",
+  () => bootGsosFromSlot5("03"), 900000)
 
 // The 800 KB Apple II DeskTop volume boots ProDOS 8 (not GS/OS) straight from
 // slot 5, so the guest pulls its own kernel and its startup application out of
