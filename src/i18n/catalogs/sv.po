@@ -1,7 +1,7 @@
 msgid ""
 msgstr ""
 "Project-Id-Version: Apple2TS\n"
-"PO-Revision-Date: 2026-11-19 14:51+0000\n"
+"PO-Revision-Date: 2026-11-30 14:51+0000\n"
 "Last-Translator: bittin1ddc447d824349b2 "
 "<bittin1ddc447d824349b2@users.noreply.hosted.weblate.org>\n"
 "Language-Team: Swedish <https://hosted.weblate.org/projects/apple2ts/browser-"
@@ -143,7 +143,7 @@ msgstr "Maskin"
 
 msgctxt "machine.iigsDeskPanel"
 msgid "Desk Accessories (Ctrl + Open Apple + Esc)"
-msgstr ""
+msgstr "Skrivbordsverktyg (Ctrl + Open Apple + Esc)"
 
 msgctxt "machine.models.apple2p"
 msgid "Apple II+"
