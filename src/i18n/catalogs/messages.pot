@@ -131,6 +131,10 @@ msgctxt "machine.configuration"
 msgid "Machine"
 msgstr ""
 
+msgctxt "machine.iigsDeskPanel"
+msgid "Desk Accessories (Ctrl + Open Apple + Esc)"
+msgstr ""
+
 msgctxt "machine.models.apple2p"
 msgid "Apple II+"
 msgstr ""

@@ -1,4 +1,4 @@
-import ReactDOM from "react-dom/client"
+﻿import ReactDOM from "react-dom/client"
 import { act } from "react"
 import LinkBuilder, { getBaseAppUrl } from "./linkbuilder"
 import { DEFAULT_SLOT_CONFIG_GS } from "../../common/utility"
@@ -232,7 +232,7 @@ describe("LinkBuilder Apple IIgs link", () => {
     expect(link).not.toContain("speed=")
 
     expect(selectValue(container, "Machine:")).toBe("Apple IIgs")
-    expect(selectValue(container, "Speed of emulator:")).toBe("2.8 MHz")
+    expect(selectValue(container, "Speed of emulator:")).toBe("2.8 MHz (Normal GS)")
   })
 
   test("carries a non-default IIgs speed through the IIgs labels", () => {
@@ -241,7 +241,7 @@ describe("LinkBuilder Apple IIgs link", () => {
     // parameter silently disappears from the link.
     emulate("APPLE2GS", 8192, 0, DEFAULT_SLOT_CONFIG_GS)
     openBuilder(container)
-    expect(selectValue(container, "Speed of emulator:")).toBe("1.02 MHz")
+    expect(selectValue(container, "Speed of emulator:")).toBe("1.02 MHz (Normal IIe)")
     expect(builtLink(container)).toContain("speed=normal")
   })
 
@@ -283,12 +283,12 @@ describe("LinkBuilder Apple IIgs link", () => {
     // A family switch resets the speed mode too, so the GS default stays out of
     // the link and the panel shows the GS profile instead of the classic row.
     expect(link).not.toContain("speed=")
-    expect(selectValue(container, "Speed of emulator:")).toBe("2.8 MHz")
+    expect(selectValue(container, "Speed of emulator:")).toBe("2.8 MHz (Normal GS)")
   })
 
   test("a GS-to-classic switch drops GS speed mode and slot cards", () => {
     openBuilder(container)
-    expect(selectValue(container, "Speed of emulator:")).toBe("2.8 MHz")
+    expect(selectValue(container, "Speed of emulator:")).toBe("2.8 MHz (Normal GS)")
     pickOption(container, "Machine:", "Apple IIe (enhanced)")
     const link = builtLink(container)
     expect(link).not.toContain("machine=apple2gs")

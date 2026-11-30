@@ -27,7 +27,7 @@ jest.mock("../main2worker", () => ({
 jest.mock("../devices/audio/midiselect", () => ({
   getMidiDeviceOptions: () => [
     { type: "built-in-synth", label: "Built-in MIDI Synthesizer" },
-    { type: "enable-web-midi", label: "Enable External MIDI…" },
+    { type: "enable-web-midi", label: "Enable External MIDIâ€¦" },
   ],
   isMidiDeviceSelected: (option: { type: string }) => option.type === "built-in-synth",
   handleMidiDeviceSelect: jest.fn(async () => {}),
@@ -115,8 +115,8 @@ test("installed cards expose their own audio menus and actions", async () => {
     act(() => audioButton("Passport MIDI").click())
     expect(container.textContent).toContain("Built-in MIDI Synthesizer")
     expect(container.textContent).not.toContain("Enable FM Audio")
-    await clickMenuItem("Enable External MIDI…")
-    expect(handleMidiDeviceSelect).toHaveBeenCalledWith({ type: "enable-web-midi", label: "Enable External MIDI…" })
+    await clickMenuItem("Enable External MIDIâ€¦")
+    expect(handleMidiDeviceSelect).toHaveBeenCalledWith({ type: "enable-web-midi", label: "Enable External MIDIâ€¦" })
 
     act(() => audioButton("VERA").click())
     await clickMenuItem("Disable FM Audio")
@@ -189,15 +189,15 @@ test("shows the IIgs machine and its built-in slot configuration in Settings", (
     // GS speed indices are clock labels, not classic multiplier labels; the
     // Settings speed dropdown must match SpeedDropdown's GS names.
     const speed = selectByName(t("config.speed"))
-    expect(speed.value).toBe("2.8 MHz")
+    expect(speed.value).toBe("2.8 MHz (Normal GS)")
     expect(Array.from(speed.querySelectorAll("option")).map(option => option.value))
       .toEqual([
         "Snail",
         "Slow",
-        "1.02 MHz",
-        "2.8 MHz",
-        "7.1 MHz",
-        "14.3 MHz",
+        "1.02 MHz (Normal IIe)",
+        "2.8 MHz (Normal GS)",
+        "7.1 MHz (Zip GS basic)",
+        "14.3 MHz (Zip GSX Supra)",
         "Warp",
       ])
   } finally {
@@ -302,7 +302,7 @@ test("cross-family Settings machine switches restore the profile default speed",
     slotsMock.mockReturnValue(DEFAULT_SLOT_CONFIG_GS)
     act(() => root.render(<SettingsDialog {...({ updateDisplay: jest.fn() } as unknown as DisplayProps)} />))
     expect(selectByName(t("linkBuilder.machine")).value).toBe("Apple IIgs")
-    expect(selectByName(t("config.speed")).value).toBe("2.8 MHz")
+    expect(selectByName(t("config.speed")).value).toBe("2.8 MHz (Normal GS)")
 
     act(() => {
       const machine = selectByName(t("linkBuilder.machine"))
