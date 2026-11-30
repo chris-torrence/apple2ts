@@ -33,12 +33,17 @@ const initDriveState = (index: number, drive: number, hardDrive: boolean): Drive
     writableFileHandle: null,
     lastAppleWriteTime: -1,
     optimalTiming: 32,  // bits per 125 ns, so 32 = 4 µs
-    // Indices 4/5 are the IIgs slot-5 bays: Sony 3.5" mechanisms even while
-    // empty. The identity cannot wait for media, or an empty bay answers the
-    // 5.25" status path and software polling disk-in-place (ZZ Copy launched
+    // Index 4 is the IIgs's built-in slot-5 Sony drive: a 3.5" mechanism even
+    // while empty. The identity cannot wait for media, or an empty bay answers
+    // the 5.25" status path and software polling disk-in-place (ZZ Copy launched
     // from a slot-7 hard drive) starts "Reading..." instead of asking for the
     // source disk. Mounting a 5.25" image here overrides it during decode.
-    is35: index >= 4,
+    // Index 5 is the second slot-5 bay, i.e. the external drive connector: it is
+    // only a mechanism once media is mounted (decodeDisk sets is35), otherwise
+    // the machine would report two Sony drives and GS/OS 6.0.1 on ROM 03 grew
+    // its boot allocation by one device, which parked a relocation record on a
+    // bank boundary and made the Finder fail with $110A (AGENTS.md section 11.9).
+    is35: index === 4,
     blockMedia35: false,
     spindleOn: false,
     enable35: false,
