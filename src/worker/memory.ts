@@ -308,6 +308,82 @@ const readIigsVideoCounter = (wantHorz: boolean): number => {
 }
 
 
+// The IIgs border is part of the raster, not a decoration: $C034's low nibble is
+// the border colour, and software paints it by writing that register at dot-timed
+// positions while the beam is inside the border rows. One refresh of writes is
+// therefore the whole picture, and nothing else in the machine can paint it. The
+// XMAS Demo draws its scrolling message under the X-MAS logo exactly this way
+// (bank-0 routine $43BC: wait for `$C02E == $DF`, drop SHR, then ~300 STX/STZ $34
+// at three-cycle spacing across the bottom border rows), so an emulator that only
+// stores $C034 loses the message: apple2ts did, and the menu marquee never showed.
+//
+// The whole refresh is kept, not just the rows that carry the top and bottom
+// bands: the visible picture rows have their own border colour in the left and
+// right margins (the 48/56 pixels beside the 640-pixel SHR window), and the demo's
+// first screen paints those too - a grey picture inside a black frame means the
+// side borders were never sampled. gssquared's border texture is one sample per
+// video cycle, and our refresh runs the 70 border/VBL rows first (gssquared's
+// 192-261: bottom border 1-21, blanking, then top border 51-69) followed by the
+// 192 visible picture rows 70-261, so the raster rows line up one to one.
+const BORDER_ROWS = 262
+// 65 video cycles per line, spelled out instead of read from motherboard: the two
+// modules import each other, so that constant is still undefined while this module
+// initializes and the buffer below would come out empty.
+const BORDER_CYCLES_PER_ROW = 65
+const BORDER_RASTER_SIZE = BORDER_ROWS * BORDER_CYCLES_PER_ROW
+const borderRaster = new Uint8Array(BORDER_RASTER_SIZE) // refresh being scanned
+const borderDisplay = new Uint8Array(BORDER_RASTER_SIZE) // last complete refresh
+let borderLastCycle = 0
+let borderLastColor = 0
+
+const paintBorderSpan = (from: number, to: number, color: number) => {
+  if (to <= from) return
+  borderRaster.fill(color, Math.max(0, from), Math.min(BORDER_RASTER_SIZE, to))
+}
+
+// Seal one refresh of border writes and hand it to the renderer. The colour still
+// on the wire runs to the end of the refresh; finish it there, publish the
+// completed raster, then start the new refresh already carrying that colour (the
+// register did not reset).
+const sealBorderRaster = () => {
+  paintBorderSpan(borderLastCycle, BORDER_RASTER_SIZE, borderLastColor)
+  borderDisplay.set(borderRaster)
+  borderRaster.fill(borderLastColor)
+  borderLastCycle = 0
+}
+
+// Every $C034 write on a IIgs: the colour goes on the wire at the beam position of
+// the write and stays there until the next one, so paint span (previous write, this
+// write) with the previous colour before recording the new one. The beam position
+// is passed in rather than read here so the capture can be exercised directly.
+//
+// Publishing is NOT done here. A refresh is one picture, and the only point where
+// every write of that picture is in the buffer is the video refresh boundary (see
+// beginShrFrame), exactly like the SHR seal. Sealing at "the first write of the
+// next refresh", which this used to do by assuming that write lands behind the
+// previous one, publishes whatever happens to be painted so far: the X-MAS Demo's
+// split-demo card paints its bottom-border bars from a routine whose first write
+// moves with the animation, so some refreshes had no behind-the-last-write and
+// republished the previous picture, and the five red bars stuttered between
+// consecutive frames (visible at every CPU speed, including $C036 slow mode).
+// A write that goes backwards inside a refresh now just repaints from the lower
+// scan so the later write wins; the frame is sealed once, at the boundary.
+export const noteBorderColorWrite = (nibble: number, beamCycle: number) => {
+  const scan = Math.max(0, Math.min(VIDEO_CYCLES_PER_FRAME - 1, Math.floor(beamCycle)))
+  if (scan < borderLastCycle) borderLastCycle = scan
+  paintBorderSpan(borderLastCycle, scan, borderLastColor)
+  borderLastColor = nibble
+  borderLastCycle = scan
+}
+
+export const getBorderDisplay = (): Uint8Array => borderDisplay
+const resetBorderRaster = () => {
+  borderRaster.fill(0)
+  borderDisplay.fill(0)
+  borderLastCycle = 0
+  borderLastColor = 0
+}
+
 // The Sony 3.5" LSS runs off the machine's video clock, not the CPU clock:
 // gssquared Floppy35_woz::head_advance_per_cycle() advances
 // (4 * POSITION_ADV_PER_CYCLE * 16) / optimal_bit_timing = 1024/opt sixty-fourths
@@ -1887,6 +1963,7 @@ const memSetSoftSwitch = (addr: number, value: number) => {
             case 0xC034: // Clock Control + Border Color
                 iigsClock.writeControl(value)
                 iigsRegisters[0x34] = value // Also store for border color
+                if (currentMachineName === "APPLE2GS") noteBorderColorWrite(value & 0x0F, getIigsBeamPos())
                 break
 
             case 0xC036: // SPEED register: bit 7 = 1 → fast (2.8 MHz in native mode)
@@ -2517,6 +2594,24 @@ let shrCompleteValid = false
 // Rows already captured for this frame. A store reaching one of these rows
 // happens behind the beam: the capture will never see it again this frame.
 const shrCapturedRows = new Uint8Array(SHR_LINES)
+// Which rows of the refresh are drawn by the VGC's SHR scanner (1) and which by
+// the Mega II's IIe scanner (0). A IIgs raster program can drop $C029 bit 7 for
+// part of the field - the XMAS Demo hides SHR for the bottom scanlines so its
+// classic text marquee shows through - so the displayed picture is a mix and the
+// UI needs the map to know which half of a row it is looking at.
+const shrFrameRowShr = new Uint8Array(SHR_LINES)
+const shrCompleteRowShr = new Uint8Array(SHR_LINES)
+// Did the refresh just ending / in progress draw any SHR row at all? This is
+// latched at the refresh boundary rather than sampled at post time: the beam
+// races $C029 inside VBL, so reading the switch when the state is handed to the
+// UI says "SHR off" half the time and makes the window resize every frame.
+let shrFrameHadShr = false
+let shrCompleteHadShr = false
+// Did any visible line of this refresh get looked at, SHR or not? Needed so a
+// refresh that is entirely IIe (the demo's setup pass, where $C029 bit 7 stays
+// clear for the whole field) can flip the display back to the Mega II picture
+// instead of leaving the last SHR frame on screen.
+let shrFrameHadAny = false
 
 // Called from doReset(): the next SHR frame must start from a full window rather
 // than from whatever the previous machine or session left behind.
@@ -2525,6 +2620,11 @@ export const resetShrBeamFrame = () => {
   shrCompleteValid = false
   shrCapturedRows.fill(0)
   shrLatePainted.fill(0)
+  shrFrameRowShr.fill(0)
+  shrCompleteRowShr.fill(0)
+  shrFrameHadShr = false
+  shrCompleteHadShr = false
+  resetBorderRaster()
 }
 
 // Called at the video refresh boundary, before VBL: the rows captured for the
@@ -2534,16 +2634,35 @@ export const resetShrBeamFrame = () => {
 // captured and be folded as late draws. That falsely folded TimePilot's mask
 // pass over the plane and erased it from the picture.
 export const beginShrFrame = () => {
+  // The border refresh that just ended is sealed here for the same reason the SHR
+  // frame is: the boundary is the only point where the whole picture is in the
+  // buffer. See noteBorderColorWrite.
+  sealBorderRaster()
   // Seal the refresh that just ended before clearing its row flags. The run
   // loop can start inside one refresh and stop inside the next, so the working
   // buffer can hold the tail of one picture and the head of another; posting the
   // sealed frame is what keeps that torn half-picture off the screen.
-  if (shrBeamValid) {
+  //
+  // The seal is gated on "the refresh drew SHR rows", not on shrBeamValid: a
+  // raster program that drops SHR for the tail of the field (XMAS Demo's classic
+  // text marquee under the logo) leaves the last line captured as IIe, so
+  // shrBeamValid is false at every boundary and the seal never runs - the UI
+  // then keeps re-showing one frozen refresh and every moving part of the demo
+  // (scrolling marquee, snow, stars, the mouse-selected band) stands still.
+  if (shrFrameHadShr) {
     shrCompleteFrame.set(shrBeamFrame)
+    shrCompleteRowShr.set(shrFrameRowShr)
+    shrCompleteHadShr = true
     shrCompleteValid = true
     shrBeamFrame.set(shrCompleteFrame)
+  } else if (shrFrameHadAny) {
+    // A refresh that showed no SHR at all: the display is the IIe picture.
+    shrCompleteHadShr = false
   }
+  shrFrameHadShr = false
+  shrFrameHadAny = false
   shrCapturedRows.fill(0)
+  shrFrameRowShr.fill(0)
 }
 
 // Fold one linear run of the window into the frame. A run always starts on an
@@ -2572,9 +2691,20 @@ export const captureShrBeamLine = (beamLine: number): void => {
     shrDbg.events.push({ pc: -2, offset: beamLine, clock: getIigsVideoClock() })
   }
   if (!isIigsShrActive()) {
-    shrBeamValid = false
+    // The VGC is in IIe mode for this line: the picture on it comes from the
+    // Mega II scanner, not the SHR window. Only the row map changes - the SHR
+    // frame keeps the content it captured while the switch was high, and
+    // shrBeamValid stays set so the next SHR line resumes the capture instead of
+    // re-snapshotting the whole window from live memory mid-frame.
+    shrFrameHadAny = true
+    const ly0 = Math.floor((beamLine * SHR_LINES) / SHR_BEAM_LINES)
+    const ly1 = Math.min(SHR_LINES - 1,
+      Math.max(ly0, Math.floor(((beamLine + 1) * SHR_LINES) / SHR_BEAM_LINES) - 1))
+    for (let y = ly0; y <= ly1; y++) shrFrameRowShr[y] = 0
     return
   }
+  shrFrameHadAny = true
+  shrFrameHadShr = true
   if (!shrBeamValid) {
     // First SHR line since power-on / $C029 going high: take the whole window
     // once so no row keeps the previous session's content.
@@ -2594,6 +2724,7 @@ export const captureShrBeamLine = (beamLine: number): void => {
     const scbOff = 0x7d00 + y
     shrBeamFrame[scbOff] = aux[linear ? iigsAuxLinearToPhys(0x9d00 + y) : 0x9d00 + y]
     shrCapturedRows[y] = 1
+    shrFrameRowShr[y] = 1
   }
   // The palette table is re-read at the start of every line by the real VGC, but
   // it belongs to the whole frame in our renderer, so refresh it once per frame
@@ -2687,6 +2818,17 @@ const noteLateShrStore = (cpuOffset: number, data: number): void => {
   }
 }
 
+// Does the picture on screen come from the VGC's SHR scanner at all? Latched per
+// refresh so it does not follow the mid-VBL $C029 race: querying the switch when
+// the state is handed to the UI made the window flip between the 640x400 SHR
+// geometry and the 560x384 IIe one every frame.
+export const isIigsShrFrameActive = (): boolean => shrFrameHadShr || shrCompleteHadShr
+
+// Per-row picture source of the sealed refresh (see shrCompleteRowShr). The UI
+// draws the 0 rows from the IIe text page so a mixed field composites the way
+// the real VGC does - the XMAS Demo hides SHR under its scrolling marquee.
+export const getShrRowMode = (): Uint8Array => shrCompleteRowShr.slice()
+
 // What the screen shows. Falls back to the raw window while SHR is off, so the
 // legacy Mega II display and classic machines are untouched - and so a frame
 // captured by a previous IIgs session cannot outlive the machine switch.
@@ -2698,7 +2840,7 @@ export const getShrDisplayed = (): Uint8Array =>
 // with the head of the next. The working frame is still what tests and probes
 // inspect while a refresh is in progress; getShrDisplayed() keeps that meaning.
 export const getShrCompletedDisplay = (): Uint8Array =>
-  shrCompleteValid && isIigsShrActive() ? shrCompleteFrame.slice() : getShrDisplayed()
+  shrCompleteValid && isIigsShrFrameActive() ? shrCompleteFrame.slice() : getShrDisplayed()
 
 // The 65816 ROM's live mouse position, as the guest sees it. ROM 01 publishes
 // it in the text-page screen holes ($047C/$057C = X, $04FC/$05FC = Y); ROM 03
