@@ -71,6 +71,9 @@ import { memory, memGet, getTextPage, getHires, memoryReset,
   setIigsSlotRegister,
   setIigsRomVersion,
   isIigsRom03,
+  iigsSlot5TransferActive,
+  IIGS_28_CYCLES_PER_REFRESH,
+  setIigs35MediaTurboForTesting,
   iigsRegisters} from "./memory"
 import { setButtonState, handleGamepads, setJoystickClockSource, setJoystickCyclesPerRefresh } from "./devices/joystick"
 import { handleGameSetup } from "./games/game_mappings"
@@ -381,6 +384,10 @@ const advanceGsAztecDelay = () => {
 
 export const setGsDiskLoadAccelerationForTesting = (enabled: boolean) => {
   gsDiskLoadAccelerationEnabled = enabled
+  // The slot-5 media turbo is part of the same browser load acceleration and
+  // lives in memory.ts; push it here rather than reading this module's flag
+  // there, which would add a module-level cycle.
+  setIigs35MediaTurboForTesting(enabled)
 }
 // ---- IIgs slot 5: the /ENBL holdover wait in the ROM's 3.5" reader ----
 // The 3.5" nibble reader in the ROM's bank $E1 image ($6A6E; the same bytes are
@@ -816,6 +823,9 @@ let didConfiguration = false
 export const configureMachine = () => {
   if (didConfiguration) return
   didConfiguration = true
+  // Slot-5 media turbo follows the browser load-acceleration switch (see
+  // setGsDiskLoadAccelerationForTesting and memory.ts iigs35MediaTurbo).
+  setIigs35MediaTurboForTesting(gsDiskLoadAccelerationEnabled)
   resetCycleCountCallbacks()
   clearSlotCardStateHandlers()
 
@@ -2176,9 +2186,65 @@ const doAdvance6502 = () => {
 
 
 let audioClockPort: MessagePort | null = null
-const advanceScheduledFrame = () => frameClock.advance(
-  performance.now(), refreshTime, doAdvance6502, () => performance.now(),
-)
+// ---- IIgs slot 5: 3.5" disk turbo pacer ----
+// The media turbo in memory.ts (iigs35MediaTurbo) keeps the drive's bit cell a
+// fixed span of *CPU cycles*, so a slot-5 load is never slower than the machine
+// is set to be. At the faithful 2.8 MHz setting that changes nothing in guest
+// time - a full 3.5" copy is still ~63 s of emulated machine time because the
+// media really is 500 kbit/s of wall time - so the machine is advanced at up to
+// the emulator's own throughput for as long as the drive is streaming. Only the
+// pacing changes: every turbo frame is an ordinary doAdvance6502() refresh, so
+// the guest timeline, media position, DOC march and every register read are
+// exactly the frames they would have been; wall time and nothing else shrinks.
+//
+// How many extra refreshes fit in one refresh interval is measured, not assumed:
+// the pacer keeps an EMA of the last frame's wall cost and packs frames while
+// the next one still fits, up to a cap. At 2.8 MHz the run loop costs ~7 ms per
+// frame, so two refreshes land per 16.7 ms tick; at 14.3 MHz a frame already
+// costs more than a tick, so the turbo simply declines and the disk keeps the
+// honest pacing. Capped so the page still receives a frame per tick to paint,
+// and enabled only with the browser disk-load accelerations.
+const GS_SLOT5_TURBO_MAX_FRAMES = 4
+let gsSlot5FrameCostMs = 0
+let gsSlot5TurboFrameCount = 0
+let gsSlot5TurboPacerEnabled = true
+export const setGsSlot5TurboPacerForTesting = (enabled: boolean) => {
+  gsSlot5TurboPacerEnabled = enabled
+}
+export const resetGsSlot5TurboForTesting = () => {
+  gsSlot5TurboFrameCount = 0
+  gsSlot5FrameCostMs = 0
+}
+export const gsSlot5TurboFrameCountForTesting = () => gsSlot5TurboFrameCount
+const slot5TurboWanted = () =>
+  gsSlot5TurboPacerEnabled && gsDiskLoadAccelerationEnabled &&
+  // Below the 2.8 MHz reference the Settings speed is the point (Snail, Slow,
+  // Normal IIe): fast-forwarding there would silently undo the user's choice, so
+  // those loads rely on the media turbo alone.
+  cpuCyclesPerRefresh >= IIGS_28_CYCLES_PER_REFRESH &&
+  iigsSlot5TransferActive(Math.max(1, getIigsCpuCyclesPerRefresh() * 0.5))
+const bumpFrameCost = (tickStart: number) => {
+  const cost = performance.now() - tickStart
+  gsSlot5FrameCostMs = gsSlot5FrameCostMs === 0 ? cost : gsSlot5FrameCostMs * 0.75 + cost * 0.25
+}
+
+const advanceScheduledFrame = () => {
+  const tickStart = performance.now()
+  const ran = frameClock.advance(tickStart, refreshTime, doAdvance6502, () => performance.now())
+  if (!ran) return
+  bumpFrameCost(tickStart)
+  // Warp (refreshTime 0) is already unthrottled, and a paused/idle machine has
+  // nothing to advance.
+  if (refreshTime <= 0 || cpuRunMode !== RUN_MODE.RUNNING) return
+  if (!slot5TurboWanted()) return
+  const budgetEnd = tickStart + refreshTime
+  for (let frames = 1; frames < GS_SLOT5_TURBO_MAX_FRAMES; frames++) {
+    if (performance.now() + gsSlot5FrameCostMs > budgetEnd) break
+    if (cpuRunMode !== RUN_MODE.RUNNING || !slot5TurboWanted()) break
+    gsSlot5TurboFrameCount++
+    doAdvance6502()
+  }
+}
 
 export const attachAudioClockPort = (port: MessagePort) => {
   audioClockPort?.close()
