@@ -4,7 +4,7 @@ import { decodeDiskData } from "./decodedisk"
 import { doPauseDiskDrive, doResetDiskDrive, iwmDiskChange35 } from "./diskdata"
 import { fluxBuildCheckpoints, fluxLand, isFluxTrack } from "./fluxtrack"
 import { enableHardDrive } from "./harddrivedata"
-import { DRIVE, canDriveTakeImage, FLUX_KIND, is2ImgWriteProtected, isHardDriveImage, isThreePointFiveInchImage, updateWozCrc } from "../../common/utility"
+import { DRIVE, canDriveTakeImage, FLUX_KIND, is2ImgWriteProtected, isHardDriveImage, isThreePointFiveInchImage, set2ImgWriteProtected, updateWozCrc } from "../../common/utility"
 import { getMachineCapabilities } from "../../common/machine_profile"
 import { getCurrentMachineName, setIigsCloudLayerFilename } from "../memory"
 import { buildFloppy35Bitstream, FLOPPY35_OPTIMAL_TIMING } from "./floppy35"
@@ -462,6 +462,30 @@ export const doSetEmuDriveProps = (props: DriveProps) => {
   driveState[index].cloudData = props.cloudData
   driveState[index].writableFileHandle = props.writableFileHandle
   passDriveData()
+}
+
+// The Disk menu's write-protect checkbox is backed by the image itself: a 2IMG
+// container records "read only" in its header flags (bit 31), so unchecking the
+// box has to clear that bit and checking it has to set it. Otherwise the file
+// keeps its old lock and the next mount silently protects the disk again. This
+// is deliberately a separate message from the routine props sync: mounting a
+// .2mg into a drive the user had protected would otherwise rewrite (and dirty)
+// the image from a plain motor-start update.
+export const doSetEmuDriveWriteProtected = (index: number, isWriteProtected: boolean) => {
+  driveState[index].isWriteProtected = isWriteProtected || driveState[index].fluxKind !== FLUX_KIND.NONE
+  const headerChanged = set2ImgWriteProtected(driveData[index], driveState[index].isWriteProtected)
+  if (!headerChanged) {
+    passDriveData()
+    return
+  }
+  // The image content changed, so a save/download has to persist the new flag.
+  driveState[index].diskHasChanges = true
+  const dprops = getDriveProps(index, true)
+  passDriveProps(dprops, true)
+  previousProps[index] = {diskHasChanges: dprops.diskHasChanges,
+    motorRunning: dprops.motorRunning,
+    spindleOn: dprops.spindleOn,
+    status: dprops.status}
 }
 
 export const hasHardDriveMounted = () => {

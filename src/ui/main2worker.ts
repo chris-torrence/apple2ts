@@ -598,6 +598,13 @@ export const passSetDriveProps = (props: DriveProps) => {
   doPostMessage(MSG_MAIN.DRIVE_PROPS, props)
 }
 
+// The Disk menu's write-protect toggle. Separate from the routine props sync
+// because it also edits a 2IMG container's header lock bit, so the worker knows
+// the image is dirty and hands the updated bytes back for saving/downloading.
+export const passSetDriveWriteProtected = (index: number, isWriteProtected: boolean) => {
+  doPostMessage(MSG_MAIN.DRIVE_WRITE_PROTECT, { index, isWriteProtected })
+}
+
 export const passSiriusJoyport = (mode: boolean) => {
   doPostMessage(MSG_MAIN.SIRIUS_JOYPORT, mode)
 }

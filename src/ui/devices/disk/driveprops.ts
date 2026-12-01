@@ -17,9 +17,10 @@ import {
   updateWozCrc,
   getDiskBlobForSync,
   is2ImgWriteProtected,
+  set2ImgWriteProtected,
 } from "../../../common/utility"
 import { clearDialogMessageContext, hasDialogMessageContext, showGlobalProgressModal } from "../../ui_utilities"
-import { passSetDriveNewData, requestSetDriveNewData, passSetDriveProps, passSetBinaryBlock, passPasteText, handleGetRunMode, handleGetMachineName, passSetRunMode } from "../../main2worker"
+import { passSetDriveNewData, requestSetDriveNewData, passSetDriveProps, passSetDriveWriteProtected, passSetBinaryBlock, passPasteText, handleGetRunMode, handleGetMachineName, passSetRunMode } from "../../main2worker"
 import { internetArchiveUrlProtocol, getDiskImageUrlFromIdentifier } from "./internetarchive_utils"
 import {
   isDemoZooDiskUrl,
@@ -263,6 +264,18 @@ export type StandbyDisk = {
 const standbyDisks: StandbyDisk[][] = Array.from({ length: MAX_DRIVES }, () => [])
 const standbyActiveIndex: number[] = Array.from({ length: MAX_DRIVES }, () => 0)
 
+// Standby lists are built by several loaders (local files, remote URLs, cloud
+// accounts, archives) that never parse the image, and they all hand out
+// `isWriteProtected: false`. A locked .2mg has to carry its 2IMG header lock
+// into the list, otherwise the drive panel's write-protect box - and the menu
+// bar checkbox that reads the same drive props - says the disk is writable
+// while the emulator refuses every write.
+const withImageWriteProtection = (disk: StandbyDisk): StandbyDisk => (
+  disk.isWriteProtected || !is2ImgWriteProtected(disk.diskData)
+    ? disk
+    : { ...disk, isWriteProtected: true }
+)
+
 export const getStandbyDisks = (driveIndex: number): StandbyDisk[] => {
   if (driveIndex < 0 || driveIndex >= MAX_DRIVES) return []
   const drive = driveProps[driveIndex]
@@ -314,14 +327,14 @@ export const syncActiveDiskToStandby = (driveIndex: number) => {
 
 export const setStandbyDisks = (driveIndex: number, disks: StandbyDisk[], activeIndex = 0) => {
   if (driveIndex < 0 || driveIndex >= MAX_DRIVES) return
-  standbyDisks[driveIndex] = [...disks]
+  standbyDisks[driveIndex] = disks.map(withImageWriteProtection)
   standbyActiveIndex[driveIndex] = Math.max(0, Math.min(activeIndex, disks.length - 1))
 }
 
 export const appendStandbyDisks = (driveIndex: number, newDisks: StandbyDisk[]) => {
   if (driveIndex < 0 || driveIndex >= MAX_DRIVES) return
   getStandbyDisks(driveIndex)
-  standbyDisks[driveIndex].push(...newDisks)
+  standbyDisks[driveIndex].push(...newDisks.map(withImageWriteProtection))
 }
 
 export const swapStandbyDisk = async (
@@ -349,7 +362,8 @@ export const swapStandbyDisk = async (
   driveProps[driveIndex].filename = target.filename
   driveProps[driveIndex].diskData = target.diskData
   driveProps[driveIndex].diskHasChanges = target.diskHasChanges
-  driveProps[driveIndex].isWriteProtected = target.isWriteProtected
+  driveProps[driveIndex].isWriteProtected =
+    target.isWriteProtected || is2ImgWriteProtected(target.diskData)
   driveProps[driveIndex].writableFileHandle = target.writableFileHandle
   driveProps[driveIndex].cloudData = target.cloudData
   driveProps[driveIndex].lastLocalFileWriteTime = target.lastLocalFileWriteTime
@@ -400,7 +414,19 @@ export const handleSetDiskWriteProtected = (
   isWriteProtected: boolean,
 ) => {
   driveProps[index].isWriteProtected = isWriteProtected
-  passSetDriveProps(driveProps[index])
+  // A mounted .2mg records write protection in its own 2IMG header flags (bit
+  // 31), so the checkbox has to write through to the image: checking it marks
+  // the file read-only, unchecking it clears the lock. Without this the file
+  // keeps its old flag and protecting/unprotecting from the menu would not
+  // survive a save or a remount. The worker mirrors the same edit and passes the
+  // updated bytes back.
+  if (set2ImgWriteProtected(driveProps[index].diskData, isWriteProtected)) {
+    driveProps[index].diskHasChanges = true
+    // The standby lists share this buffer, but their cached flags need the
+    // update too or switching back to this image would restore the old lock.
+    syncActiveDiskToStandby(index)
+  }
+  passSetDriveWriteProtected(index, isWriteProtected)
 }
 
 export const handleEjectDisk = (index: number) => {

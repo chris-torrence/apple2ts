@@ -26,7 +26,7 @@ import { attachAudioClockPort, doSetRunMode, doSetSpeedMode,
   setMemoryDumpState,
   doSetAutoSnapshot,
   getIigsVblCount} from "./motherboard"
-import { doSetEmuDriveNewData, doSetEmuDriveProps } from "./devices/drivestate"
+import { doSetEmuDriveNewData, doSetEmuDriveProps, doSetEmuDriveWriteProtected } from "./devices/drivestate"
 import { apple2KeyRelease, openIigsRomDeskPanel, sendKeySequence, setKeyboardState, sendTextToEmulator } from "./devices/keyboard"
 import {
   hasConditionalInputSequence,
@@ -541,6 +541,11 @@ if (typeof self !== "undefined") {
       case MSG_MAIN.DRIVE_PROPS: {
         const props = e.data.payload as DriveProps
         doSetEmuDriveProps(props)
+        break
+      }
+      case MSG_MAIN.DRIVE_WRITE_PROTECT: {
+        const payload = e.data.payload as { index: number, isWriteProtected: boolean }
+        doSetEmuDriveWriteProtected(payload.index, payload.isWriteProtected)
         break
       }
       case MSG_MAIN.DRIVE_NEW_DATA: {
