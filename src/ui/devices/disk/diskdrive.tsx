@@ -20,6 +20,7 @@ import {
   faGlobe, faLayerGroup,
   faLock, faPause, faRotate, faStar, faSync
 } from "@fortawesome/free-solid-svg-icons"
+import { getBlankDiskFilename } from "./blankdisk"
 import { OneDriveCloudDrive } from "./onedriveclouddrive"
 import { GoogleDrive } from "./googledrive"
 import { setDiskImageToLocalStorage } from "../../localstorage"
@@ -573,7 +574,7 @@ const DiskDrive = (props: DiskDriveProps) => {
             label: t("disk.insertBlankDisk"),
             icon: faFloppyDisk,
             isDisabled: dprops.hardDrive,
-            onClick: () => { handleSetDiskFromFile("blank.woz", null, dprops.index) }
+            onClick: () => { handleSetDiskFromFile(getBlankDiskFilename(dprops.index), null, dprops.index) }
           },
           {
             label: "-"
