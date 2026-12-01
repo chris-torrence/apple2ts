@@ -390,14 +390,13 @@ export const doSetEmuDriveNewData = (props: DriveProps, forceIndex: boolean = fa
   }
 
   driveState[index] = initDriveState(index, drive, isHardDrive)
-  // The disk-switched latch means "the media came out since the firmware last
-  // reset the switch". gssquared's Floppy35_woz::mount() clears it and
-  // unmount() raises it, so a mount has to clear the eject latch, and removing
-  // the media has to raise it. Keeping the eject latch across an insert makes a
-  // copier's disk-change check read the just-inserted target as ejected.
-  driveState[index].diskSwitched = hasRequestedMedia
-    ? false
-    : Boolean(prevDrive?.diskSwitched) || (prevDrive?.filename ?? "") !== ""
+  // An insert must not clear the latch the preceding eject raised (KEGS
+  // config.c), and the insert itself is a disk change too: GS/OS and ProDOS
+  // games poll the disk-switched latch to notice that the requested disk went
+  // in, so a mount has to raise it and control 0x9 (reset the switch) is what
+  // clears it.
+  driveState[index].diskSwitched =
+    Boolean(prevDrive?.diskSwitched) || hasRequestedMedia || (prevDrive?.filename ?? "") !== ""
   if (preserveHead) {
     driveState[index].quarterTrack = savedQuarterTrack
     driveState[index].prevQuarterTrack = savedPrevQuarterTrack

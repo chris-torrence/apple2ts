@@ -70,13 +70,32 @@ testWithDisk("ejecting the slot-5 disk leaves the image mounted but reports an e
   expect(sense(1, 1, 0, 0)).toBe(1)
 
   // Inserting media again puts the disk back in place; the boot disk is still
-  // there to be read once the program accepts it as the source. gssquared's
-  // mount() clears the disk-switched latch, and that is what lets the copier
-  // accept the disk it just received instead of reading it as still ejected.
+  // there to be read once the program accepts it as the source.
   mount35("Disk 1.2mg")
   const restored = getDriveStateByIndex(4)
   expect(restored.diskInPlace).toBe(true)
-  expect(restored.diskSwitched).toBe(false)
   expect(sense(0, 0, 0, 1)).toBe(0)
+})
+
+// GS/OS (and a game that asks for "disk 2 of 2") notices a swapped disk by
+// polling the disk-switched latch: media change raises it, control 0x9 (reset
+// switch) clears it. If a mount clears the latch itself, the guest sees no
+// change at all and keeps asking for the disk the user already inserted.
+testWithDisk("inserting a different disk raises the disk-switched latch", () => {
+  setIsTesting()
+  doSetMachineName("APPLE2GS")
+  mount35("Disk 1.2mg")
+  const ds = getDriveStateByIndex(4)
+  // Control 0x9 resets the switch; the firmware does this once it has seen the
+  // current media, so the next insert is the change it polls for.
+  ds.diskSwitched = false
   expect(sense(1, 1, 0, 0)).toBe(0)
+
+  mount35("Disk 2.2mg")
+
+  expect(getDriveStateByIndex(4).diskSwitched).toBe(true)
+  // Selector 0x6 (CA0/CA1 on, CA2 off, SEL=0) is the disk-switched latch:
+  // 1 = the media changed since the switch was last reset.
+  expect(sense(1, 1, 0, 0)).toBe(1)
+  expect(sense(0, 0, 0, 1)).toBe(0)
 })
