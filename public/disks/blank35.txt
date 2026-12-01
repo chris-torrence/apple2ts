@@ -1,0 +1,26 @@
+Welcome to ProDOS 2.4.3 on 800 KB 3.5-inch media!
+
+This is the same ProDOS 2.4.3 welcome disk as the 5.25" blank.woz, so the slot-5
+bays give you the same starting point as the slot-6 ones: the machine boots from
+this disk into Applesoft BASIC. STARTUP catalogs the volume for you:
+
+]CAT
+  /PRODOS.2.4.3
+  PRODOS           SYS
+  BASIC.SYSTEM     SYS
+  STARTUP          BAS
+  COPY2PLUS        SYS
+  NS.CLOCK.SYSTEM  SYS
+  BLOCKS FREE: 1477
+
+Some useful commands at the BASIC prompt:
+
+]CAT              list the files on the disk
+]SAVE MYPROG      save the current BASIC program
+]LOAD MYPROG      load a program from the disk
+]RUN MYPROG       load and run a program
+]COPY2PLUS        run Copy2Plus to copy other disks
+
+The volume starts with 1477 free blocks, so there is plenty of room for your own
+programs and files. When you are done, the drive menu can download the whole
+image.

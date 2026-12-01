@@ -20,7 +20,7 @@ import { isDebugging, setIigsSpeedRegister, getIigsBeamPos, getIigsVideoClock, g
 import { iigsClock } from "./iigs_clock"
 import { iigsADB } from "./iigs_adb"
 import { iigsEnsoniq, docAccess } from "./devices/iigs_ensoniq"
-import { iwmAdvance35, iwmAdvance525Write, iwmFloppySpinning, iwmFlushWrites35, iwmGetSense35, iwmReadDataRegister, iwmReadHandshake35, iwmReadSense525, iwmRebase525Timing, iwmReset35Lines, iwmReset525PendingWrites, iwmResetTiming, iwmStepHead, iwmSyncDriveEnables35, iwmWriteDataRegister35, iwmWriteDataRegister525 } from "./devices/diskdata"
+import { iwmAdvance35, iwmAdvance525Write, iwmFloppySpinning, iwmFlushWrites35, iwmGetSense35, iwmReadDataRegister, iwmReadHandshake35, iwmReadSense525, iwmRebase525Timing, iwmReset35Lines, iwmReset525PendingWrites, iwmResetTiming, iwmSettleWriteBurst35, iwmStepHead, iwmSyncDriveEnables35, iwmWriteDataRegister35, iwmWriteDataRegister525 } from "./devices/diskdata"
 import { getDriveBitstreamByIndex, getDriveDataByIndex, getDriveStateByIndex } from "./devices/drivestate"
 
 // 0x00000: main memory
@@ -391,9 +391,60 @@ const resetBorderRaster = () => {
 // (0.5 for the 2 us cell every 3.5" image declares). Converting through the
 // effective CPU clock keeps the media rate exact in every speed mode, including
 // $C036 slow mode where a bit cell really is two CPU cycles.
+// A 2.8 MHz IIgs is the machine every slot-5 title was written against: the
+// ROM's 3.5" reader needs ~45 CPU cycles per byte (8 bit cells of the 2 us cell)
+// and 46727 cycles per refresh is exactly what it gets. That reference span is
+// what the slot-5 media turbo below ties the bit cell to.
+export const IIGS_28_CYCLES_PER_REFRESH = 46727
+// Slot-5 3.5" media turbo. The faithful cell above is a span of *wall* time (2
+// us, the video clock the LSS runs from), and that makes the disk's wall time
+// independent of the Settings speed - the reported symptom. Real GS software is
+// written against a fixed CPU budget per byte, not against a wall clock, so
+// clocking the same number of bit cells per *CPU cycle* keeps the guest's
+// cycles-per-byte budget exactly as on a 2.8 MHz IIgs while the disk's wall time
+// scales with the selected speed:
+//   1.02 MHz (Normal IIe): media slows to a 2.7x longer byte, which is the only
+//     way the 3.5" reader can keep up at all - it cannot at 1986 speed.
+//   2.8 MHz  (Normal GS):  identical to the faithful model, 2 us per cell.
+//   7.1/14.3 MHz: the disk data rate rises with the CPU, so a load is not 2.5x
+//     or 5x slower in wall time than the same load at 2.8 MHz.
+// Gated by the browser's disk-load acceleration (motherboard.ts owns the flag);
+// tests leave it off so the faithful cell stays pinned.
+let iigs35MediaTurbo = false
+export const setIigs35MediaTurboForTesting = (turbo: boolean) => {
+  iigs35MediaTurbo = turbo
+}
+export const getIigs35MediaTurboForTesting = () => iigs35MediaTurbo
 const iigsDiskBitCellCycles35 = (driveIndex: number) => {
   const optimalTiming = getDriveStateByIndex(driveIndex).optimalTiming || 16
+  if (iigs35MediaTurbo) {
+    return (IIGS_28_CYCLES_PER_REFRESH / VIDEO_CYCLES_PER_FRAME) * (optimalTiming / 8)
+  }
   return (getIigsCpuCyclesPerRefresh() / VIDEO_CYCLES_PER_FRAME) * (optimalTiming / 8)
+}
+export const iigsDiskBitCellCycles35ForTesting = (driveIndex: number) =>
+  iigsDiskBitCellCycles35(driveIndex)
+// How recent a slot-5 data/handshake access has to be for the turbo pacer in the
+// run loop to consider the machine media-bound (see motherboard.ts). A streaming
+// sector is polled every few cycles, so a frame's worth of slack is plenty.
+// The accesses must also be dense: GS/OS checks the slot-5 handshake now and
+// then to look for a disk (at the desktop, once a second), and a lone poke is
+// not a transfer - only back-to-back register traffic is.
+const IIGS_35_STREAM_GAP_CYCLES = 256
+let iigs35LastTransferCycle = -1
+let iigs35Streaming = false
+export const iigs35MarkTransfer = () => {
+  const gap = iigs35LastTransferCycle < 0 ? Infinity : s6502.cycleCount - iigs35LastTransferCycle
+  iigs35Streaming = gap >= 0 && gap <= IIGS_35_STREAM_GAP_CYCLES
+  iigs35LastTransferCycle = s6502.cycleCount
+}
+export const iigsSlot5TransferActive = (windowCycles: number) => {
+  if (!iigs35Streaming || iigs35LastTransferCycle < 0) return false
+  return s6502.cycleCount - iigs35LastTransferCycle <= windowCycles
+}
+export const resetIigsSlot5TransferForTesting = () => {
+  iigs35LastTransferCycle = -1
+  iigs35Streaming = false
 }
 
 // The Sony 3.5" mechanism coasts for ~0.5 s of machine time after /ENBL drops
@@ -508,6 +559,15 @@ export const iigsSetIwmEnable35 = (enable35: boolean) => {
 }
 // $C031 write: the Disk Control Port drives the IIgs floppy drives.
 export const iigsWriteDiskControlPort = (value: number) => {
+  // gssquared IWM2::write() fast-forwards before decoding the write, so a 3.5"
+  // byte still shifting finishes on the track of the bay that queued it before
+  // EN35/HDSEL change which drive the LSS is looking at.
+  if (iwmEnable35) {
+    const drive = IWM_FLOPPY_BASE[5] + iwmDriveSelect
+    const cycles = iigsDiskBitCellCycles35(drive)
+    iwmAdvance35(drive, iwmFloppySpinning(drive, iwmEnblAsserted()), cycles)
+    iwmSettleWriteBurst35(cycles)
+  }
   iwmDiskRegister = value
   iigsSetIwmEnable35((value & 0x40) !== 0)
 }
@@ -1658,6 +1718,15 @@ const memGetSoftSwitch = (addr: number): number => {
     if (iwmEnable35) {
       iwmAdvance35(iwmDriveIndex,
         iwmFloppySpinning(iwmDriveIndex, iwmEnblAsserted()), iigsDiskBitCellCycles35(iwmDriveIndex))
+      // Slot-5 turbo pacer signal: a mounted, spinning 3.5" bay being polled
+      // through the data ($C0EC) or handshake ($C0ED) register means the guest is
+      // waiting on the media clock, not on its own work. Status/head-step
+      // registers are deliberately not a signal: GS/OS pokes them at the desktop
+      // to look for a disk, and that is not a sector stream.
+      if ((reg === 0x0c || reg === 0x0d) && iigs35FloppyHasMedia(iwmDriveIndex) &&
+        iwmFloppySpinning(iwmDriveIndex, iwmEnblAsserted())) {
+        iigs35MarkTransfer()
+      }
     }
     // $C0E0-$C0E7 are the head stepper lines (CA0-CA2 plus LSTRB). They apply on
     // every access, not just reads, because firmware strobes them either way.
@@ -2044,6 +2113,17 @@ const memSetSoftSwitch = (addr: number, value: number) => {
     // Apple IIgs built-in IWM ($C0E0-$C0EF)
     if (currentMachineName === "APPLE2GS" && addr >= 0xC0E0 && addr <= 0xC0EF) {
         const reg = addr & 0x0F
+        // gssquared IWM2::write() starts with fast_forward() while the lines
+        // still select whatever the previous access left. That matters most for
+        // a 3.5" burst: a byte still shifting belongs to the drive that queued
+        // it, so it has to finish there before SEL/ENBL/HDSEL reroute the LSS.
+        if (iwmEnable35) {
+            const settleDrive = IWM_FLOPPY_BASE[5] + iwmDriveSelect
+            const settleCycles = iigsDiskBitCellCycles35(settleDrive)
+            iwmAdvance35(settleDrive,
+                iwmFloppySpinning(settleDrive, iwmEnblAsserted()), settleCycles)
+            iwmSettleWriteBurst35(settleCycles)
+        }
         switch (reg) {
             case 0x08: iwmSetEnableSwitch(false); break
             case 0x09: iwmSetEnableSwitch(true); break
@@ -2070,6 +2150,10 @@ const memSetSoftSwitch = (addr: number, value: number) => {
             iwmStepHead(iwmDriveIndex, reg, iwmEnblAsserted(), (iwmDiskRegister >> 7) & 1)
         }
         if (iwmQ6 && iwmQ7 && (reg & 1)) {
+            // Same slot-5 pacer signal for the write direction: the CPU queues a
+            // byte at $C0ED and then waits on the handshake for the LSS to shift
+            // it onto the media.
+            if (iwmEnable35 && iigs35FloppyHasMedia(iwmDriveIndex)) iigs35MarkTransfer()
             if (!iwmEnblAsserted()) {
                 // Mode register: only writable while ENABLE is released
                 // (gssquared IWM2::write). Switching out of async mode ends a

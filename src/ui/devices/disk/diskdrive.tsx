@@ -20,6 +20,7 @@ import {
   faGlobe, faLayerGroup,
   faLock, faPause, faRotate, faStar, faSync
 } from "@fortawesome/free-solid-svg-icons"
+import { getBlankDiskFilename } from "./blankdisk"
 import { OneDriveCloudDrive } from "./onedriveclouddrive"
 import { GoogleDrive } from "./googledrive"
 import { setDiskImageToLocalStorage } from "../../localstorage"
@@ -196,7 +197,7 @@ export const saveDiskToDevice = async (index: number) => {
   }
   passSetDriveProps(nextProps)
   await prepWritableFile(index, writableFileHandle)
-  await handleSaveWritableFile(index, writableFileHandle)
+  await handleSaveWritableFile(index, writableFileHandle, true)
   nextProps.diskHasChanges = false
   nextProps.lastLocalFileWriteTime = Date.now()
   passSetDriveProps(nextProps)
@@ -333,7 +334,7 @@ const DiskDrive = (props: DiskDriveProps) => {
     dpropsTmp.cloudData = await cloudProvider.upload(dprops.filename, blob)
     if (dpropsTmp.cloudData) {
       if (dpropsTmp.writableFileHandle) {
-        await handleSaveWritableFile(dprops.index)
+        await handleSaveWritableFile(dprops.index, undefined, true)
         dpropsTmp.writableFileHandle = null
       }
       dpropsTmp.diskHasChanges = false
@@ -364,7 +365,7 @@ const DiskDrive = (props: DiskDriveProps) => {
       dpropsTmp.lastLocalFileWriteTime = -1
       passSetDriveProps(dpropsTmp)
       prepWritableFile(index, writableFileHandle)
-      await handleSaveWritableFile(index, writableFileHandle)
+      await handleSaveWritableFile(index, writableFileHandle, true)
       dpropsTmp.diskHasChanges = false
       // eslint-disable-next-line react-hooks/purity
       dpropsTmp.lastLocalFileWriteTime = Date.now()
@@ -573,7 +574,7 @@ const DiskDrive = (props: DiskDriveProps) => {
             label: t("disk.insertBlankDisk"),
             icon: faFloppyDisk,
             isDisabled: dprops.hardDrive,
-            onClick: () => { handleSetDiskFromFile("blank.woz", null, dprops.index) }
+            onClick: () => { handleSetDiskFromFile(getBlankDiskFilename(dprops.index), null, dprops.index) }
           },
           {
             label: "-"
@@ -815,7 +816,7 @@ const DiskDrive = (props: DiskDriveProps) => {
                   setSwapperPopupLocation(undefined)
                   if (idx !== standbyActiveIndex) {
                     if (dprops.diskHasChanges && dprops.writableFileHandle) {
-                      await handleSaveWritableFile(dprops.index)
+                      await handleSaveWritableFile(dprops.index, undefined, true)
                     }
                     await swapStandbyDisk(props.index, idx, undefined, triggerStandbyUpdate)
                   }

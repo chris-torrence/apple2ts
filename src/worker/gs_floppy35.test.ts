@@ -251,6 +251,80 @@ const mount800K = (data: Uint8Array) => {
 // bit 0 of the side byte. Decoding only the low 6 makes cylinders 64-79 report
 // themselves as 0-15, and every write splice into them is then discarded for
 // addressing the wrong track.
+// The media is a ring. A sector whose data field starts within a few bytes of
+// the track's end has that field wrapped to the front of the track, so a
+// decoder that only pairs address->data in a single linear lap drops it. That
+// silently loses exactly one sector per affected track-side on every writeback,
+// which is what made a track-by-track copier produce a target disk whose stale
+// blocks could not be read back. Rotate a track so one data field really does
+// straddle the end and require every sector to decode.
+testWithFixtures(DISK_PATH)("3.5\" decode pairs a sector whose data field wraps past the track end", () => {
+  const data = new Uint8Array(fs.readFileSync(DISK_PATH))
+  const { ds, stream } = mount800K(data)
+  const index = 0
+  const start = ds.trackStart[index]
+  const nbits = ds.trackNbits[index]
+  expect(nbits % 8).toBe(0)
+
+  const readBit = (bit: number) => (stream[start + (bit >> 3)] >> (7 - (bit & 7))) & 1
+  const readByte = (bit: number) => {
+    let value = 0
+    for (let i = 0; i < 8; i++) {
+      value = (value << 1) | ((bit + i < nbits) ? readBit(bit + i) : readBit(bit + i - nbits))
+    }
+    return value
+  }
+
+  // Locate the first address field on the track and rotate the ring so that it
+  // ends exactly at the track end: the address field then still sits inside the
+  // lap, but its data field (64 bits of address field + 50 bits of gap later)
+  // starts past the end and is only reachable by wrapping the scan.
+  let addrBit = -1
+  for (let bit = 0; bit + 24 <= nbits; bit++) {
+    if (readByte(bit) === 0xD5 && readByte(bit + 8) === 0xAA && readByte(bit + 16) === 0x96) {
+      addrBit = bit
+      break
+    }
+  }
+  expect(addrBit).toBeGreaterThanOrEqual(0)
+  let dataBit = -1
+  for (let bit = addrBit + 64; bit < addrBit + 64 + 400; bit++) {
+    if (readByte(bit % nbits) === 0xD5 && readByte((bit + 8) % nbits) === 0xAA &&
+      readByte((bit + 16) % nbits) === 0xAD) {
+      dataBit = bit
+      break
+    }
+  }
+  expect(dataBit).toBeGreaterThan(addrBit)
+  // Rotating the ring so the address field ends at the track end moves the
+  // data field past the end: its sync bytes and payload wrap to the front.
+  const rotate = (addrBit + 64) & ~7
+  const bytes = nbits / 8
+  const rotated = new Uint8Array(16 + bytes + 32)
+  for (let i = 0; i < bytes; i++) {
+    rotated[16 + i] = stream[start + ((i + (rotate >> 3)) % bytes)]
+  }
+  const rotatedAddrBit = (((addrBit - rotate) % nbits) + nbits) % nbits
+  const rotatedDataBit = (((dataBit - rotate) % nbits) + nbits) % nbits
+  // The address field ends exactly at the track end and the data field follows
+  // it 50 bits into the next lap, so its sync bytes are out of the linear lap.
+  expect(rotatedAddrBit + 64).toBeLessThanOrEqual(nbits)
+  expect(rotatedAddrBit + 114).toBeGreaterThan(nbits)
+  expect(rotatedDataBit).toBeLessThan(100)
+
+  const decoded = decodeFloppy35Track(rotated, 16, nbits)
+  expect(decoded).toHaveLength(SECTORS_PER_ZONE[0])
+  const info = getFloppy35PayloadInfo(data)
+  for (const sector of decoded) {
+    expect(sector.track).toBe(0)
+    expect(sector.side).toBe(0)
+    const block = floppy35SectorOffset(0, sector.sector, 0)
+    expect(Array.from(sector.data)).toEqual(Array.from(
+      data.subarray(info.offset + block * FLOPPY35_SECTOR_SIZE,
+        info.offset + (block + 1) * FLOPPY35_SECTOR_SIZE)))
+  }
+})
+
 testWithFixtures(DISK_PATH)("3.5\" media decodes all 160 track-sides with their own cylinder and block", () => {
   const data = new Uint8Array(fs.readFileSync(DISK_PATH))
   const info = getFloppy35PayloadInfo(data)

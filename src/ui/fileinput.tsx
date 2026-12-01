@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { CLOUD_SYNC, FILE_SUFFIXES_ALL, getCleanDiskFilename, RUN_MODE } from "../common/utility"
 import BinaryFileDialog from "./devices/binaryfiledialog"
 import { RestoreSaveState } from "./save_restore_ui"
-import { appendStandbyDisks, handleSetDiskOrFileFromBuffer, prepWritableFile, setStandbyDisks, StandbyDisk } from "./devices/disk/driveprops"
+import { appendStandbyDisks, handleSetDiskOrFileFromBuffer, prepWritableFile, requestWritableFilePermission, setStandbyDisks, StandbyDisk } from "./devices/disk/driveprops"
 import { handleGetRunMode } from "./main2worker"
 import { decompressAllDiskFiles, compareDiskFilenames } from "../common/zip_utils"
 import { isFileSystemApiSupported } from "./ui_utilities"
@@ -148,6 +148,12 @@ const FileInput = (props: DisplayProps & { onLoadSuccess?: () => void }) => {
       if (handles && handles.length > 0) {
         const items = []
         for (const handle of handles) {
+          // Ask for write permission while the user gesture that opened the
+          // picker is still active. A disk opened read-only cannot be saved
+          // back from the 3-second auto-save timer: Chrome answers
+          // createWritable() with "User activation is required to request
+          // permission" and nothing is ever written to the host file.
+          await requestWritableFilePermission(handle, true)
           const file = await handle.getFile()
           items.push({ file, handle })
         }

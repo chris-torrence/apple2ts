@@ -174,6 +174,7 @@ export enum MSG_MAIN {
   ENSONIQ_DOC_REQUEST,
   ADB_TRACE_REQUEST,
   IIGS_DESK_PANEL,
+  DRIVE_WRITE_PROTECT,
 }
 
 // Compatibility exports for legacy callers. The source of truth now lives in
@@ -672,6 +673,39 @@ export const isThreePointFiveInchImage = (filename: string, fileSize: number) =>
     return fileSize === FLOPPY35_BLOCK_SIZE
   }
   return false
+}
+
+// A 2IMG header stores its flags word at $10 little-endian; bit 31 is the media
+// lock ("write-protected"). That is the only place a .2mg records write
+// protection, and the IIgs slot-5 drive has to answer its "disk locked" status
+// selector from it (ZZ Copy and other copiers check that line). No magic/offset
+// parsing is needed here: the header flags are at a fixed offset.
+const is2ImgContainer = (diskData?: Uint8Array) =>
+  !!diskData && diskData.length >= 64 &&
+  diskData[0] === 0x32 && diskData[1] === 0x49 &&
+  diskData[2] === 0x4D && diskData[3] === 0x47
+
+export const is2ImgWriteProtected = (diskData?: Uint8Array) => {
+  return is2ImgContainer(diskData) && (diskData![0x13] & 0x80) !== 0
+}
+
+// Write the media lock back into a 2IMG container's flags word. The Disk menu's
+// write-protect checkbox is backed by the image itself: checking it has to mark
+// the .2mg read-only, and unchecking it has to clear the header bit, otherwise
+// the file keeps its old lock and the next mount silently protects the disk
+// again. Returns true when the header actually changed (so callers can mark the
+// image dirty and persist it). Mutates in place: the UI and the standby lists
+// share this buffer.
+export const set2ImgWriteProtected = (
+  diskData: Uint8Array | undefined,
+  isWriteProtected: boolean,
+) => {
+  if (!is2ImgContainer(diskData)) return false
+  const data = diskData!
+  const locked = (data[0x13] & 0x80) !== 0
+  if (locked === isWriteProtected) return false
+  data[0x13] = isWriteProtected ? (data[0x13] | 0x80) : (data[0x13] & 0x7F)
+  return true
 }
 
 export const isHardDriveImage = (filename: string, fileSize: number) => {

@@ -26,13 +26,15 @@ Apple2TS features a flexible **Expansion Slot Configuration** system allowing re
 
 * = Default Card
 
+On the IIgs (`GS_PROFILE`), slots 5 and 6 are built-in ports instead of card slots: slot 5 is the SmartPort controller for the two 3.5" drives (`S5,D1`/`S5,D2`) and slot 6 is the Disk II controller for the two 5.25" drives (`S6,D1`/`S6,D2`). Slot 7 defaults to empty and can take a SmartPort card.
+
 The explicit `CLASSIC_PROFILE` / `GS_PROFILE` models in `src/common/machine_profile.ts` are the source of truth for slot defaults, speed tables, boot/disk bay rules, and UI capabilities. Classic defaults vary by exact model (`APPLE2P`: slot 3 `videoterm`; `APPLE2EU`/`APPLE2EE`: aux-card RAM variants), while the IIgs profile exposes built-in slot functions and has no VERA or Passport entry. The Settings dialog and Link Builder read slot defaults and slot-3 choices from the selected profile, and Link Builder speed rows come from `getProfileSpeedOptions` / `getProfileSpeedLabel`; both store numeric speed modes, so switching machine families restarts speed at the new profile's default instead of carrying the other family's index (classic index 0 is Normal ≈1 MHz; the IIgs default index 1 is 2.8 MHz), and Link Builder also resets slots, ramdisk, and VERA state. Persisted machine names validate against `ALL_MACHINE_NAMES` before the deployment Settings menu filter. Explicit title-link surfaces deliberately cross that boundary: URL `?machine=` parameters resolve against every `ALL_MACHINE_NAMES` machine without the deployment filter, and the Link Builder always offers all four rows, so apple2ts.com can boot a IIgs title through a link while its Settings droplist stays classic-only and apple2gts.com can boot a classic title the same way. Exact-model rendering and input differences (II+ character map, IIe unenhanced MouseText, GS ADB) come from `getMachineTraits`, so text copy, glyph rendering, display sizing and the startup page do not branch on model ids. Single-instance cards automatically handle slot exclusivity, and UI peripheral buttons (printer, floppy drives, hard drives) dynamically disable and grey out when their respective slot is set to `None`.
 
 ---
 
 ## Disk Drives & Multi-Disk Swapping
 
-Apple2TS provides full emulation for 5.25" floppy drives, SmartPort 3.5" hard drives, and VERA SD storage, featuring advanced container support and multi-disk swapping:
+Apple2TS provides full emulation for 5.25" floppy drives, the IIgs's built-in 3.5" drives, SmartPort 3.5" hard drives, and VERA SD storage, featuring advanced container support and multi-disk swapping:
 
 ### Supported Disk Formats & Compressed Containers
 - **Disk Images**: `.woz` (WOZ 1.0 and 2.0 bitstream images with accurate bit timing, write-back, and automatic CRC32 recalculation; WOZ 2.1 FLUX tracks, read only), `.a2r` (A2R3 5.25" flux captures, read only), `.2mg`, `.dsk`, `.do`, `.po`, `.hdv`, `.bin`, and `.bas`.
@@ -40,13 +42,15 @@ Apple2TS provides full emulation for 5.25" floppy drives, SmartPort 3.5" hard dr
 - **Auto-Mounting Multi-Disk Archives**: Dropping or loading a `.zip`, `.7z`, or `.gz` containing multiple disk images automatically extracts and mounts all discovered disks into the drive's swapper playlist, immediately booting the first disk.
 
 ### Multi-Disk Swapper
-- **Drives Supported**: Floppy Drive 1 & 2 (Slot 6), Hard Drive 1 & 2 (Slot 7), and VERA SD Card 1 (Slot 2 & Slot 4).
+- **Drives Supported**: Floppy Drive 1 & 2 (Slot 6), IIgs 3.5" Drive 1 & 2 (Slot 5), Hard Drive 1 & 2 (Slot 7), and VERA SD Card 1 (Slot 2 & Slot 4).
 - **Visual Badge Indicator**: When a drive holds multiple disks, a multi-disk badge icon (layered disks) appears at the lower-right of the drive button.
 - **Interactive Swapping**:
   - **Click on Badge**: Directly opens the quick-swap popup menu listing all mounted standby disks for instant selection.
   - **Drive Menu**: Under the drive's main dropdown menu, access the "Standby Disks" submenu to select disks, "Load Additional Disk(s)..." to append disks to the active drive, or "Eject All Disks" / "Save All Disks".
+  - **Insert Blank Disk**: Inserts a bootable ProDOS 2.4.3 welcome disk into the drive that was clicked: an 800 KB 3.5" `blank.2mg` on the IIgs slot-5 bays, the 5.25" `blank.woz` elsewhere.
 - **Write-Back & Dirty Disks**:
   - Modified disks are visually indicated in red with an asterisk (`*`).
+  - **Write Protect**: The drive's Write Protect checkbox stops writes to the disk. For `.2mg` images it is tied to the 2IMG header's media-lock flag, so ticking or clearing the box updates that flag in the mounted image.
   - Saving or downloading modified floppy disks saves back to `.woz` format with freshly updated CRC32 checksums, preserving all track/sector modifications for real hardware and other emulators.
 
 ### URL Parameters & Link Builder
@@ -54,6 +58,7 @@ Apple2TS provides full emulation for 5.25" floppy drives, SmartPort 3.5" hard dr
 - **Custom Disk Labels & Comments**: Append an optional display title separated by a pipe (`|`) to any disk entry (e.g., `#sideA.woz|Boot Disk,sideB.woz|Scenario Disk` or `&s6d1_1=save.dsk|Player Roster`). The custom title is displayed on the drive status and inside the quick-swap popup menu.
 - **Per-Drive URL Parameters**:
   - Floppy: `&s6d1=...`, `&s6d2=...` (or `&disk=...`, `&disk2=...`).
+  - IIgs 3.5": `&s5d1=...`, `&s5d2=...`.
   - Hard Drive: `&s7d1=...`, `&s7d2=...` (or `&harddrive=...`, `&harddrive2=...`).
   - VERA SD: `&s2d1=...`, `&s4d1=...`.
   - Multi-Disk Extra Slots: `&s6d1_1=...`, `&s6d1_2=...`, `&s6d2_1=...`, `&s7d1_1=...`, `&s2d1_1=...`, etc.

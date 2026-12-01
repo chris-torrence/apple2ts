@@ -27,6 +27,10 @@ describe("findCatalogHelpFile", () => {
     expect(findCatalogHelpFile("blank.woz")).toBe("blank.txt")
   })
 
+  it("finds the Help file declared for the internal 3.5\" blank disk", () => {
+    expect(findCatalogHelpFile("blank.2mg")).toBe("blank35.txt")
+  })
+
   it("finds Help when a direct loader uses the bundled-disk URL prefix", () => {
     expect(findCatalogHelpFile("/disks/Eamon%201.po")).toBe("Eamon 1.txt")
   })

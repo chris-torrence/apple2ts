@@ -194,5 +194,10 @@ export const internalDiskResources = [
   {
     diskUrl: "blank.woz",
     helpFile: "blank.txt"
+  },
+  {
+    // The 3.5" blank disk used by the IIgs slot-5 bays; see blankdisk.ts.
+    diskUrl: "blank.2mg",
+    helpFile: "blank35.txt"
   }
 ]
