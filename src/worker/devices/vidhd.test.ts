@@ -1,6 +1,6 @@
 import { VidHD } from "./vidhd"
-import { memGet, memSet } from "../memory"
-import { doBoot, enableVidHD, disableVidHD } from "../motherboard"
+import { getShr, gsROM, gsSystemROM, memGet, memSet } from "../memory"
+import { doBoot, doSetMachineName, enableVidHD, disableVidHD } from "../motherboard"
 import { setIsTesting } from "../worker2main"
 
 describe("VidHD Expansion Card Emulation", () => {
@@ -114,5 +114,39 @@ describe("VidHD Expansion Card Emulation", () => {
     expect(memGet(0xC029, false)).toBe(0x80)
 
     disableVidHD()
+  })
+
+  // Reported from the UI: a IIgs session running Pitch Dark SHR, then a switch
+  // to //e with the VidHD card in slot 3 and Total Replay loaded, painted a black
+  // screen with a few stray scanlines. The //e kept the IIgs' gsROM, so getShr()
+  // took its IIgs branch and read the (empty) Mega II aux window instead of the
+  // //e aux bank where the card's SHR window actually lives.
+  test("a IIgs to //e machine switch drops the GS ROM state so SHR reads the //e aux bank", () => {
+    setIsTesting()
+    // The IIgs session loads both ROM images ...
+    doSetMachineName("APPLE2GS")
+    expect(gsROM.length).toBeGreaterThan(0)
+    expect(gsSystemROM.length).toBeGreaterThan(0)
+
+    // ... and switching to a //e must not keep them: getShr(), memGet24() and
+    // isIigsRom03() all key off those buffers.
+    doSetMachineName("APPLE2EE")
+    expect(gsROM.length).toBe(0)
+    expect(gsSystemROM.length).toBe(0)
+
+    enableVidHD(3)
+    // On a classic machine the card's SHR window is the //e aux bank $2000-$9FFF.
+    memSet(0xC005, 0) // SETAUX: guest writes go to the aux bank
+    for (let i = 0; i < 0x8000; i++) memSet(0x2000 + i, (i * 7) & 0xff)
+    memSet(0xC029, 0x80) // SHR on (VidHD NEWVIDEO)
+
+    const shr = getShr()
+    expect(shr.length).toBe(0x8000)
+    expect(shr[0]).toBe(0)
+    expect(shr[1]).toBe(7)
+    expect(shr[0x4321]).toBe((0x4321 * 7) & 0xff)
+
+    disableVidHD()
+    memSet(0xC004, 0) // RAMWRITE: leave the machine writing to main again
   })
 })

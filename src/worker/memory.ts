@@ -444,6 +444,7 @@ const readIigsVideoCounter = (wantHorz: boolean): number => {
   return v
 }
 
+
 // The IIgs border is part of the raster, not a decoration: $C034's low nibble is
 // the border colour, and software paints it by writing that register at dot-timed
 // positions while the beam is inside the border rows. One refresh of writes is
@@ -742,6 +743,18 @@ const patchIigsRom03Slot5DirectPage = (rom: Uint8Array) => {
 
 export const doSetRom = (machineName: MACHINE_NAME) => {
   currentMachineName = machineName
+  // A machine switch has to drop the IIgs ROM images: the classic path below
+  // never overwrites them, and readers take a non-empty gsROM/gsSystemROM as
+  // "this is a IIgs". Left behind after a IIgs session, a //e keeps them, so
+  // getShr() takes its IIgs branch and reads the Mega II aux window instead of
+  // the //e aux bank - a VidHD Super Hi-Res screen then paints an empty frame
+  // (black screen with a few stray scanlines). memGet24() likewise keeps
+  // mapping banks $FC-$FF as system ROM, and isIigsRom03() keeps reporting the
+  // previous machine's ROM.
+  gsROM = new Uint8Array(0)
+  gsSystemROM = new Uint8Array(0)
+  iigsRomFirstBank = 0xFE
+  iigsRomBankFFOffset = 0x10000
   let romStr = ""
   switch (machineName) {
     case "APPLE2P":
@@ -796,7 +809,7 @@ export const gsRAM = new Uint8Array(8 * 1024 * 1024)
 // Debug-only (?adbtrace=1): record the program counter of every CPU read of
 // the mouse/button hole addresses plus the bank-$E1 mirrors GS/OS can reach
 // with DB=$E1. This answers "which code reads the button state" without
-// opcode decoding (see AGENTS.md Â§41 traps).
+// opcode decoding (see AGENTS.md §41 traps).
 const probeAddresses = new Set([0x000478, 0x000578, 0x0004f8, 0x0005f8, 0x000678,
   0x000778, 0x00067c, 0x00077c, 0xe102b8, 0xe102ba, 0xe102bc, 0xe102be,
   0xe10778, 0xe1077c, 0xe10478, 0xe104f8, 0xe10578, 0xe105f8, 0xe10190,
@@ -810,6 +823,7 @@ const maybeProbe = (address: number, bank: number, offset: number) => {
     noteAdbLog("probe", address)
   }
 }
+
 
 export const memGet24 = (address: number): number => {
     const bank = (address >> 16) & 0xFF
@@ -828,7 +842,7 @@ export const memGet24 = (address: number): number => {
     // 256KB in banks $FC-$FF (bank $FC at image offset 0). The Mega II banks
     // $E0/$E1 and the shadowed banks $00/$01 read the *last* ROM bank (the
     // IIe-compatibility ROM) through their language-card window when RDROM is
-    // set â€” matching gssquared rom_bank_ff_offset().
+    // set — matching gssquared rom_bank_ff_offset().
     if (gsSystemROM && gsSystemROM.length > 0) {
         if (bank >= iigsRomFirstBank && bank <= 0xFF) {
             return gsSystemROM[((bank - iigsRomFirstBank) << 16) | offset]
@@ -1275,6 +1289,7 @@ export const iigsInitInterrupts = () => {
     iigsResetIwm()
 }
 
+
 export const setRamWorks = (size: number) => {
   // Clamp to 64K...16M and make sure it is a multiple of 64K
   size = Math.max(64, Math.min(8192, size))
@@ -1487,7 +1502,7 @@ export const updateAddressTables = () => {
 }
 
 // Used for jumping to custom TS functions when program counter hits an address.
-// Indexed by program counter â€” lookups happen on EVERY opcode fetch in bank 00
+// Indexed by program counter — lookups happen on EVERY opcode fetch in bank 00
 // (the GS/OS hot path), so an array dereference beats Map hashing.
 export const specialJumpTable: Array<(() => void) | undefined> = new Array(0x10000).fill(undefined)
 
@@ -2226,7 +2241,7 @@ const memSetSoftSwitch = (addr: number, value: number) => {
                 if (currentMachineName === "APPLE2GS") noteBorderColorWrite(value & 0x0F, getIigsBeamPos())
                 break
 
-            case 0xC036: // SPEED register: bit 7 = 1 â†’ fast (2.8 MHz in native mode)
+            case 0xC036: // SPEED register: bit 7 = 1 → fast (2.8 MHz in native mode)
             {
                 // KEGS (moremem.c): bit 5 always clears; bits 6/5 are cleared by
                 // any write except 0x40 on ROM 03, where bit 6 is the power-on
@@ -3203,7 +3218,7 @@ export const iigsEventManagerActive = (): boolean => {
 // not redrawing, or the game *is* redrawing the buffer we show and its own erase
 // never runs. The only way to tell them apart is where the writes actually land, so
 // count them. Four integers and a bounded log; polled through the existing
-// ?romtrace=1 request/response path rather than pushed (AGENTS.md Â§26b).
+// ?romtrace=1 request/response path rather than pushed (AGENTS.md §26b).
 export const shrDbg = {
   e1: 0,   // direct bank $E1 writes into the displayed $2000-$9FFF window
   e0: 0,   // direct bank $E0 (Mega II main) writes into that window
@@ -3442,7 +3457,7 @@ export const getShrDump = () => {
       .sort((a, b) => ((b.ch1 + b.same) * 2 + b.ch2) - ((a.ch1 + a.same) * 2 + a.ch2) || (b.ch1 + b.ch2 + b.chN) - (a.ch1 + a.ch2 + a.chN))
       .slice(0, 64)
     attrib.slice(0, 40).forEach((row) => {
-      // The census PC is the address *after* the operand fetch (AGENTS.md Â§46), so
+      // The census PC is the address *after* the operand fetch (AGENTS.md §46), so
       // the bytes of the storing instruction sit before it. A window straddling it
       // is enough to find the instruction boundary and the loop around it offline,
       // and shipping it here saves a whole browser round trip.
