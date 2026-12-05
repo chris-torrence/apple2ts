@@ -1,6 +1,6 @@
 import { FrameClock } from "./frameclock"
 // Chris Torrence, 2022
-import { passAudioReset, passClickSpeaker, passMachineState, passSoftSwitchDescriptions, passWorkerOperationResult } from "./worker2main"
+import { passAudioReset, passClickSpeaker, passMachineState, passSoftSwitchDescriptions, passTxCommData, passWorkerOperationResult } from "./worker2main"
 import { setCpuPcGetter } from "./cpu_pc"
 import { s6502, setState6502, setCycleCount, setPC, getStackString, get6502Instructions } from "./instructions"
 import { hiresAddressToLine, RUN_MODE, TEST_DEBUG, DEFAULT_SLOT_CONFIG, MEMORY_DUMP_STATE, AUTO_SNAPSHOT } from "../common/utility"
@@ -74,6 +74,7 @@ import { memory, memGet, getTextPage, getHires, memoryReset,
   iigsSlot5TransferActive,
   IIGS_28_CYCLES_PER_REFRESH,
   setIigs35MediaTurboForTesting,
+  setIigsSccPrinterSink,
   iigsRegisters} from "./memory"
 import { setButtonState, handleGamepads, setJoystickClockSource, setJoystickCyclesPerRefresh } from "./devices/joystick"
 import { handleGameSetup } from "./games/game_mappings"
@@ -859,6 +860,12 @@ export const configureMachine = () => {
       // firmware at $FF:C100 answers.
       enableSerialCard(true, 1)
     }
+    // The slot-1 firmware is only the IIe-compatible path; GS/OS and most
+    // IIgs-native programs drive the built-in printer port through the SCC at
+    // $C038-$C03F instead (channel A for PR#1, channel B for the ROM serial
+    // firmware behind the Print Manager). Hand every byte the SCC transmits to
+    // the same printer stream the 6551 uses, so both paths reach the device.
+    setIigsSccPrinterSink((value) => passTxCommData(new Uint8Array([value])))
     if (currentSlotConfig[4] === "mockingboard") {
       enableMockingboard(true, 4)
     }

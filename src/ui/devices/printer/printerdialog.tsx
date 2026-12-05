@@ -18,16 +18,26 @@ import { useTranslation } from "../../../i18n/useTranslation"
 export interface PageImageProps {
   imageData: string,
   pageLength: number,
-  altText: string
+  altText: string,
+  zoom: number,
+  onToggleZoom: () => void
 }
 
+// A page is shown at a little over half the print resolution the display is
+// based on, which makes a whole sheet fit the dialog.  Clicking magnifies it:
+// the driver's raster is only as sharp as its dot grid, and at that scale a
+// 1/9 inch line of text is a few pixels tall, so the page has to be enlarged
+// to actually read what was printed.
 const PageImage = (props: PageImageProps) => {
+  const width = 1224 / 2.5
+  const height = props.pageLength * 144 / 2.5
   return <div className="printer-paper" style={{ marginBottom: "0px", borderBottom: "2px dashed #999", paddingBottom: "10px" }}>
     <img 
       src={props.imageData}
       alt={props.altText}
       className="printer-canvas"
-      style={{ width: `${1224 / 2.5}px`, height: `${props.pageLength * 144 / 2.5}px` }}
+      style={{ width: `${width * props.zoom}px`, height: `${height * props.zoom}px`, cursor: props.zoom > 1 ? "zoom-out" : "zoom-in" }}
+      onClick={props.onToggleZoom}
     />
   </div>
 }
@@ -50,6 +60,7 @@ const PrinterDialog = (props: PrinterDialogProps) => {
   const [dialogPositionX, setDialogPositionX] = useState(printerDialogPosition.x < 0 ? window.outerWidth / 2 - 275 : printerDialogPosition.x)
   const [dialogPositionY, setDialogPositionY] = useState(printerDialogPosition.y < 0 ? window.outerHeight / 2 - 400 : printerDialogPosition.y)
   const [, setPageCount] = useState(0)
+  const [pageZoom, setPageZoom] = useState(1)
 
   // Update page count to trigger re-renders when pages change
   useEffect(() => {
@@ -112,9 +123,6 @@ const PrinterDialog = (props: PrinterDialogProps) => {
     props.printer.reset()
   }
 
-  const buttonColor = "#404040"
-
-
   {/* <Dialog onClose={handleClose} open={open}> */ }
   if (!open) return (<></>)
 
@@ -142,22 +150,8 @@ const PrinterDialog = (props: PrinterDialogProps) => {
             style={{ touchAction: "none" }}>
             <svg height="28" width="120" style={{ marginLeft: "15px" }}>{imagewriter2}</svg>
             <div className="flex-row">
-              {/* <button className="push-button"
-                disabled={!hasPrinterData}
-                style={{ color: `${buttonColor}` }}
-                title="Save Stored Data"
-                onClick={props.printer.save()}>
-                <FontAwesomeIcon icon={faSave} />
-              </button>
-              <button className="push-button"
-                style={{ color: `${buttonColor}` }}
-                title="Reprint from Stored Data"
-                onClick={props.printer.load()}>
-                <FontAwesomeIcon icon={faFolderOpen} />
-              </button> */}
               <PrinterDialogConfig printer={props.printer} />
               <button className="push-button"
-                style={{ color: `${buttonColor}` }}
                 title={t("print.dumpScreen")}
                 onClick={async () => {
                   await imagewriterDumpScreen()
@@ -165,29 +159,26 @@ const PrinterDialog = (props: PrinterDialogProps) => {
                 <FontAwesomeIcon icon={faCamera} />
               </button>
               <button className="push-button"
-                style={{ color: `${buttonColor}` }}
                 title={t("print.dumpScreenInverse")}
                 onClick={async () => {
                   await imagewriterDumpScreen(true)
                 }}>
-                <FontAwesomeIcon icon={faCamera} style={{ color: "#ffffff" }} />
+                <FontAwesomeIcon icon={faCamera}
+                  style={{ color: "#ffffff", filter: "drop-shadow(0 0 1px rgba(0, 0, 0, 0.6))" }} />
               </button>
               <button className="push-button"
                 disabled={!hasPrinterData}
-                style={{ color: `${buttonColor}` }}
                 title={t("print.sendToPrinter")}
                 onClick={handlePrint}>
                 <FontAwesomeIcon icon={faPrint} />
               </button>
               <button className="push-button"
                 disabled={!hasPrinterData}
-                style={{ color: `${buttonColor}` }}
                 title={t("print.tearOff")}
                 onClick={handleClear}>
                 <FontAwesomeIcon icon={faTrashCan} />
               </button>
               <button className="push-button"
-                style={{ color: `${buttonColor}` }}
                 onClick={() => props.onClose()}>
                 <FontAwesomeIcon icon={faXmark} />
               </button>
@@ -196,14 +187,16 @@ const PrinterDialog = (props: PrinterDialogProps) => {
 
           <div style={{ 
             maxHeight: "730px", 
+            maxWidth: "min(88vw, 1100px)",
             overflowY: "auto",
-            overflowX: "hidden",
+            overflowX: "auto",
             padding: "10px"
           }}>
             {props.printer.getPages().map((pageData, index) => (
-              <PageImage key={index} imageData={pageData} pageLength={pageLength} altText={t("print.printedPage")} />
+              <PageImage key={index} imageData={pageData} pageLength={pageLength} altText={t("print.printedPage")}
+                zoom={pageZoom} onToggleZoom={() => setPageZoom((zoom) => (zoom > 1 ? 1 : 2.5))} />
             ))}
-            {(props.printer.hasRenderedData() || !props.printer.hasData()) && <CopyCanvas srcCanvas={props.canvas} pageLength={pageLength} />}
+            {(props.printer.hasRenderedData() || !props.printer.hasData()) && <CopyCanvas srcCanvas={props.printer.getCanvas() ?? props.canvas} pageLength={pageLength} />}
           </div>
         </div>
       </div>

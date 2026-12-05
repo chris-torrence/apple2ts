@@ -1,4 +1,7 @@
 import { receiveCommData } from "../serial/serialhub"
+import { getScreenSize } from "../../graphics"
+import { imageWriterDumpGeometry } from "./dumpgeometry"
+
 
 const esc = (...cmds: (string | number)[]): Uint8Array => {
   const result: number[] = []
@@ -84,67 +87,86 @@ const findClosestColorIndex = (r: number, g: number, b: number, inverse = false)
 export const imagewriterDumpScreen = async (inverse = false) => {
   // Take the Apple II screen canvas and send it to the serial printer
   const canvas = document.getElementById("hiddenCanvas") as HTMLCanvasElement
-  // get the 560 x 384 pixel data from the canvas
-  const context = canvas.getContext("2d")
+  const [sourceWidth, sourceHeight] = getScreenSize()
+  const { columns, rows, height } = imageWriterDumpGeometry(sourceWidth, sourceHeight)
+  // Scale the active screen geometry into the printer's 1152-dot row width.
+  const scaledCanvas = document.createElement("canvas")
+  scaledCanvas.width = columns
+  scaledCanvas.height = height
+  const context = scaledCanvas.getContext("2d", { alpha: false })
   if (!context) return
-  const imageData = context.getImageData(0, 0, 560, 384)
+  context.drawImage(canvas, 0, 0, sourceWidth, sourceHeight, 0, 0, columns, height)
+  const imageData = context.getImageData(0, 0, columns, height)
   const pixels = imageData.data as Uint8ClampedArray
-  // Dumping the hi-res screen to the printer:
-  // divide the screen into 8-pixel-high rows, and for each row,
-  // transmit the graphics control code ("ESC g070"), followed by the
-  // dot-column data for the row.
-  // <ESC>+n to switch to Extended Pitch (72 dpi, 576 pixels wide)
-  // <ESC>+T16 to set the line spacing to 16/144 inch for 8-pixel-high rows
-  // <ESC>+> to switch to unidirectional mode
-  const controlSetup = esc(13, "n", "T16", ">")
+
+  // Map every pixel to the closest pen combination once; the per-colour loops
+  // below then only compare pen numbers.
+  const colorIndices = new Uint8Array(columns * height)
+  for (let i = 0; i < columns * height; i++) {
+    colorIndices[i] = findClosestColorIndex(pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2], inverse)
+  }
+
+  // Dumping the screen to the printer:
+  // <ESC>+p  to switch to 144 dpi (1152 dot columns for the full page width)
+  // <ESC>+>  to switch to unidirectional mode
+  // Each 16-dot block is printed in two passes one 1/144 inch apart, with the
+  // second pass filling the dot rows the first pass leaves out, so the page gets
+  // 144 dpi vertically as well.  Every colour pass starts with a carriage return
+  // because graphics data leaves the print head where it stopped.
+  const controlSetup = esc(13, "n", "p", ">")
   receiveCommData(controlSetup)
   const nDotsPerColor: Array<number> = new Array(combinePens.length).fill(0)
 
-  for (let row = 0; row < 48; row++) {
-    for (let pass = 0; pass < 2; pass++) {
-      for (let color = 0; color < 7; color++) {
-        const rowData = new Array(560).fill(0)
-        let hasColor = false
-        for (let bit = 0; bit < 8; bit++) {
-          // For each color, create a row of indices for the 560 pixels in that row,
-          // where each index is 0-6 for the color.
-          for (let col = 0; col < 560; col++) {
-            const pixelIndex = ((row * 8 + bit) * 560 + col) * 4
-            const r = pixels[pixelIndex]
-            const g = pixels[pixelIndex + 1]
-            const b = pixels[pixelIndex + 2]
-            const index = findClosestColorIndex(r, g, b, inverse)
-            const pen = pass ? combinePens[index].pen2 : combinePens[index].pen1
-            if (pen === color) {
-              hasColor = true
-              nDotsPerColor[index]++
-              rowData[col] |=  (1 << bit)
+  for (let block = 0; block < rows; block++) {
+    for (let vpass = 0; vpass < 2; vpass++) {
+      for (let pass = 0; pass < 2; pass++) {
+        for (let color = 0; color < 7; color++) {
+          const rowData = new Array(columns).fill(0)
+          let hasColor = false
+          // Dot row vpass + 2 * bit of this block; the two passes interleave.
+          for (let bit = 0; bit < 8; bit++) {
+            const rowBase = (block * 16 + vpass + bit * 2) * columns
+            for (let col = 0; col < columns; col++) {
+              const index = colorIndices[rowBase + col]
+              const pen = pass ? combinePens[index].pen2 : combinePens[index].pen1
+              if (pen === color) {
+                hasColor = true
+                nDotsPerColor[index]++
+                rowData[col] |=  (1 << bit)
+              }
             }
           }
+          if (!hasColor) continue
+          // Send the control code and row data to the printer.
+          // A carriage return first, because every pass starts at the left
+          // margin: graphics data leaves the print head where it stopped (the
+          // printer does not return the carriage by itself).
+          // Send <ESC>+g144 to set the graphics mode for 144 * 8 = 1152 dots
+          const controlCode = esc(13, `K${String.fromCharCode(color + 48)}`, "g144")
+          const rowBytes = new Uint8Array(rowData)
+          const dataToSend = new Uint8Array(controlCode.length + rowBytes.length)
+          dataToSend.set(controlCode, 0)
+          dataToSend.set(rowBytes, controlCode.length)
+          receiveCommData(dataToSend)
         }
-        if (!hasColor) continue
-        // Send the control code and row data to the printer
-        // Send <ESC>+g070 to set the graphics mode for 70 * 8 = 560 pixels
-        const controlCode = esc(`K${String.fromCharCode(color + 48)}`, "g070")
-        const rowBytes = new Uint8Array(rowData)
-        const dataToSend = new Uint8Array(controlCode.length + rowBytes.length)
-        dataToSend.set(controlCode, 0)
-        dataToSend.set(rowBytes, controlCode.length)
-        receiveCommData(dataToSend)
       }
+      // First pass to second pass: one dot pitch (1/144 inch).  After the
+      // second pass: 15/144 inch, so the next block starts 16 dots down.
+      receiveCommData(esc(vpass === 0 ? "T01" : "T15"))
+      // <Ctrl>+J to advance the paper
+      receiveCommData(new Uint8Array([10]))
     }
-    // Send <Ctrl>+J to advance to the next line
-    receiveCommData(new Uint8Array([10]))
   }
   // Print to console the number of dots printed for each color
   for (let i = 0; i < combinePens.length; i++) {
     console.log(`Dots printed for ${combinePens[i].name}: ${nDotsPerColor[i]}`)
   }
   // Send the control codes to reset the printer to default settings
+  // <ESC>+n to switch back to Extended pitch (72 dpi)
   // <ESC>+E to switch back to default Elite pitch (96 dpi)
   // <ESC>+A to set the line spacing to default 24/144 inch
   // <ESC>+K0 to reset to black color
   // <ESC>+< to switch back to bidirectional mode
-  const controlFinish = esc("E", "A", "K0", "<")
+  const controlFinish = esc("n", "E", "A", "K0", "<")
   receiveCommData(controlFinish)
 }

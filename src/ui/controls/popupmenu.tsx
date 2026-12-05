@@ -86,7 +86,9 @@ const PopupMenu = (props: PopupMenuProps) => {
           : <div
             key={`popup-${menuIndex}`}
             aria-disabled={isItemDisabled(menuItem) || undefined}
-            className="droplist-option"
+            className={"droplist-option" +
+              ((hoveredIndex === menuIndex || (activeSubMenu && activeSubMenu.parentIndex === menuIndex))
+                ? " droplist-option-hover" : "")}
             style={{
               cursor: isItemDisabled(menuItem) ? "default" : "pointer",
               opacity: isItemDisabled(menuItem) ? 0.5 : 1,
@@ -95,7 +97,6 @@ const PopupMenu = (props: PopupMenuProps) => {
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
-              backgroundColor: (hoveredIndex === menuIndex || (activeSubMenu && activeSubMenu.parentIndex === menuIndex)) ? "#ccc" : "inherit",
             }}
             onMouseOver={(e) => {
               if (!isItemDisabled(menuItem)) {
