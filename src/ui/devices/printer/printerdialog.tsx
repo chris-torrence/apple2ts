@@ -61,6 +61,7 @@ const PrinterDialog = (props: PrinterDialogProps) => {
   const [dialogPositionY, setDialogPositionY] = useState(printerDialogPosition.y < 0 ? window.outerHeight / 2 - 400 : printerDialogPosition.y)
   const [, setPageCount] = useState(0)
   const [pageZoom, setPageZoom] = useState(1)
+  const togglePageZoom = () => setPageZoom((zoom) => (zoom > 1 ? 1 : 2.5))
 
   // Update page count to trigger re-renders when pages change
   useEffect(() => {
@@ -194,9 +195,10 @@ const PrinterDialog = (props: PrinterDialogProps) => {
           }}>
             {props.printer.getPages().map((pageData, index) => (
               <PageImage key={index} imageData={pageData} pageLength={pageLength} altText={t("print.printedPage")}
-                zoom={pageZoom} onToggleZoom={() => setPageZoom((zoom) => (zoom > 1 ? 1 : 2.5))} />
+                zoom={pageZoom} onToggleZoom={togglePageZoom} />
             ))}
-            {(props.printer.hasRenderedData() || !props.printer.hasData()) && <CopyCanvas srcCanvas={props.printer.getCanvas() ?? props.canvas} pageLength={pageLength} />}
+            {(props.printer.hasRenderedData() || !props.printer.hasData()) && <CopyCanvas srcCanvas={props.printer.getCanvas() ?? props.canvas} pageLength={pageLength}
+              zoom={pageZoom} onToggleZoom={togglePageZoom} />}
           </div>
         </div>
       </div>

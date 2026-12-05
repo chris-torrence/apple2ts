@@ -3,6 +3,8 @@ import { useRef, useEffect } from "react"
 export interface CopyCanvasProps {
   srcCanvas: HTMLCanvasElement
   pageLength: number
+  zoom: number
+  onToggleZoom: () => void
 }
 
 export const CopyCanvas = (props: CopyCanvasProps) => {
@@ -41,10 +43,14 @@ export const CopyCanvas = (props: CopyCanvasProps) => {
     }
   }, [canvasRef, props.srcCanvas, height, width])
 
+  // Same click-to-magnify as the printed pages: the copy is a full page raster
+  // drawn at max DPI, and at the resting size its 1/9 inch text is unreadable.
   return <div className="printer-paper">
       <canvas ref={canvasRef}
         className="printer-canvas"
-        style={{ width: `${width / 2.5}px`, height: `${height / 2.5}px` }}
+        style={{ width: `${width / 2.5 * props.zoom}px`, height: `${height / 2.5 * props.zoom}px`,
+          cursor: props.zoom > 1 ? "zoom-out" : "zoom-in" }}
+        onClick={props.onToggleZoom}
         hidden={false}
         width={width} height={height} />
     </div>
