@@ -699,6 +699,10 @@ let _epIgnoreUntil = 0
 let _epPerCol = 0            // bytes per dot column: 0 unknown, 1 = 8-pin, 3 = 24-pin
 let _epBand: EpBand | null = null
 let _epFinishedBand: EpBand | null = null
+let _epLineDots: number | null = null  // dot grid of the first bit image on this line
+let _epLinePass: { cols: number, rows: number, data: Uint8Array } | null = null  // and that image
+let _epLineExtra = 0         // dot rows already added under the line by later passes
+let _epLineX = 0             // dot column the line's first pass started at
 let _epLastShape: { cols: number, rows: number, perCol: number } | null = null
 let _epBareHeader: number[] | null = null
 
@@ -715,6 +719,10 @@ function epsonReset()
   _epPerCol = 0
   _epBand = null
   _epFinishedBand = null
+  _epLineDots = null
+  _epLinePass = null
+  _epLineExtra = 0
+  _epLineX = 0
   _epLastShape = null
   _epBareHeader = null
 }
@@ -742,10 +750,18 @@ function epsonAdvanceY(rows: number): boolean
     formFeed()
     _epX = 0
     _epY = 0
+    _epLineDots = null
+    _epLinePass = null
+    _epLineExtra = 0
+    _epLineX = 0
     _epLastShape = null
     return true
   }
   _epY += rows
+  _epLineDots = null
+  _epLinePass = null
+  _epLineExtra = 0
+  _epLineX = 0
   return false
 }
 
@@ -773,8 +789,52 @@ function epsonEndBand(band: EpBand)
   if (!_ctx || band.cols === 0)
     return
   const { cols, rows, perCol, data } = band
-  prerender()
   const pageDotsX = perCol === 3 ? 8 * EP24_DPI_X : 8 * (EP8_DPI_X_BY_MODE[band.mode] ?? EP8_DPI_X_DEFAULT)
+  let inked = false
+  for (let i = 0; i < data.length && !inked; i++)
+    inked = data[i] !== 0
+  // Driver v2.0 prints a line in more than one pass, each pass coming back to
+  // the left margin with a carriage return. Body text is a 640 column band on
+  // the text grid (mode 4, 90 dots/inch) followed by a strike of the same dots
+  // one column on, which is what makes it bold. The title line is taller than
+  // one eight row band: the driver prints its top half, and then a few passes
+  // later its bottom half, both starting at the left margin. The bottom half
+  // belongs directly under the top half, so it is printed one band height below
+  // the rows already on the page; together they are the complete line. (Printing
+  // the two halves over each other would only shred them, and keeping the top
+  // half alone eats the bottoms off the glyphs.) The same raster also comes back
+  // once as a 1066 column band on the double density grid (mode 2, 144
+  // dots/inch, so it prints at two thirds of the width): that pass is not the
+  // line at its proper size, so it is dropped.
+  //
+  // A pass that repeats the dots already on the line dot for dot is the bold
+  // strike and is printed over them, so the body text still comes out bold. A
+  // band with no ink (the one column band the driver uses to shift the head)
+  // always moves the head, so that strike still starts where it should.
+  let bandY = _epY
+  let bandX = _epX
+  if (inked && _epLineDots !== null && _epX < 4)
+  {
+    if (_epLineDots !== pageDotsX)
+    {
+      // A rendering of the line on another dot grid cannot land on the dots
+      // already printed: drop it, and only move the head on, so the follow on
+      // pass still starts where it did.
+      _epX += cols
+      return
+    }
+    if (!epsonSamePass(_epLinePass, cols, data))
+    {
+      // A different rendering on the grid already in use: the bottom half of a
+      // glyph too tall for one band. It goes directly under the rows printed,
+      // one band height below the pass before it, and on the same dot column the
+      // line starts at, so the two halves join without a step.
+      _epLineExtra += rows
+      bandY = _epY + _epLineExtra
+      bandX = _epLineX
+    }
+  }
+  prerender()
   const pageDotsY = perCol === 3 ? (_bmargin / _dpih) * EP24_DPI_Y : (_bmargin / _dpih) * EP8_DPI_Y
   const sx = _canvas.width / pageDotsX
   const sy = _canvas.height / pageDotsY
@@ -796,12 +856,33 @@ function epsonEndBand(band: EpBand)
       const start = c
       while (c < cols && (data[base + c] & mask) !== 0)
         c++
-      _ctx.fillRect(_epX + start, _epY + r, c - start, 1)
+      _ctx.fillRect(bandX + start, bandY + r, c - start, 1)
     }
   }
   _ctx.restore()
+  if (inked && _epLineDots === null)
+  {
+    // The first pass fixes the line's dot grid and dot column, and is the pass
+    // every later one is compared against, so the line's own rendering stays the
+    // reference.
+    _epLineDots = pageDotsX
+    _epLinePass = { cols, rows, data }
+    _epLineX = _epX
+  }
   // The head steps forward by the width of the bit image it just printed.
   _epX += cols
+}
+
+// True when a new bit image repeats a printed one dot for dot, which is how this
+// driver strikes a bold line a second time.
+function epsonSamePass(pass: { cols: number, rows: number, data: Uint8Array } | null, cols: number, data: Uint8Array): boolean
+{
+  if (!pass || pass.cols !== cols || pass.data.length !== data.length)
+    return false
+  for (let i = 0; i < data.length; i++)
+    if (pass.data[i] !== data[i])
+      return false
+  return true
 }
 
 function epsonExecCommand(): boolean
@@ -811,6 +892,10 @@ function epsonExecCommand(): boolean
   {
     case 0x40:  // ESC @ - initialize
       _epX = 0
+      _epLineDots = null
+      _epLinePass = null
+      _epLineExtra = 0
+      _epLineX = 0
       _epLastShape = null
       break
     case 0x32:  // ESC 2 - 1/6 inch line spacing
@@ -916,6 +1001,10 @@ function epsonFeedByte(b: number): boolean
       formFeed()
       _epX = 0
       _epY = 0
+      _epLineDots = null
+      _epLinePass = null
+      _epLineExtra = 0
+      _epLineX = 0
       _epLastShape = null
       _epBareHeader = null
       return true

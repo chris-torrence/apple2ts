@@ -36,7 +36,18 @@ const makeCanvas = (dots: Dot[], pages: Dot[][], rects: Rect[]) => {
     },
     save() { saved.push({ ...tf }) }, restore() { tf = saved.pop() ?? { a: 1, d: 1, e: 0, f: 0 } },
     fillRect(x: number, y: number, w: number, h: number) {
-      rects.push({ x: tf.a * x + tf.e, y: tf.d * y + tf.f, w: tf.a * w, h: tf.d * h, color: this.fillStyle })
+      const rx = tf.a * x + tf.e, ry = tf.d * y + tf.f
+      const rw = tf.a * w, rh = tf.d * h
+      // A white fill wipes the ink it covers, which is how clearing the page
+      // works.
+      if (this.fillStyle === "#FFFFFF") {
+        for (let i = rects.length - 1; i >= 0; i--) {
+          const r = rects[i]
+          if (r.x >= rx && r.x < rx + rw && r.y >= ry && r.y < ry + rh)
+            rects.splice(i, 1)
+        }
+      }
+      rects.push({ x: rx, y: ry, w: rw, h: rh, color: this.fillStyle })
     },
     clearRect() { },
     beginPath() { },
@@ -236,5 +247,95 @@ describe("Epson ESC/P bit images", () => {
     expect(ink[1].y).toBeGreaterThan(ink[0].y)
     expect(ink[2].y).toBeGreaterThan(ink[1].y)
     expect(ink[2].y - ink[1].y).toBeCloseTo(ink[1].y - ink[0].y, 0)
+  })
+
+  // The v2.0 driver's title line is taller than one eight row band, so it comes
+  // as two passes: the top half, the same raster again on the double density grid
+  // (a shrunken copy that is not the line at its proper size), and then the
+  // bottom half. The bottom half is printed directly under the top half, so the
+  // two halves make the complete line instead of shredding each other.
+  test("the title line's second half is printed under its first half", () => {
+    const rects = epsonSetup()
+    write(bytes("\x1b*\x04\x02\x00"))       // ESC * 4 2 0: the top half of the title
+    write(new Uint8Array([0x80, 0x00]))
+    write(bytes("\r"))
+    write(bytes("\x1b*\x02\x02\x00"))       // the same raster, double density: dropped
+    write(new Uint8Array([0x80, 0x00]))
+    write(bytes("\r"))
+    write(bytes("\x1b*\x02\x01\x00"))       // one blank column: the strike shift
+    write(new Uint8Array([0x00]))
+    write(bytes("\x1b*\x04\x02\x00"))       // the bottom half of the title
+    write(new Uint8Array([0x00, 0x80]))
+
+    const ink = inkRects(rects)
+    expect(ink).toHaveLength(2)
+    // The first half stays at the left margin, the bottom half one band lower.
+    expect(Math.round(ink[0].x)).toBe(0)
+    expect(Math.round(ink[1].x)).toBe(8)
+    expect(ink[1].y - ink[0].y).toBeCloseTo(64, 0)
+  })
+
+  test("a rendering of the line on another dot grid is dropped", () => {
+    const rects = epsonSetup()
+    write(bytes("\x1b*\x04\x02\x00"))
+    write(new Uint8Array([0x80, 0x00]))
+    write(bytes("\r"))
+    write(bytes("\x1b*\x02\x02\x00"))       // 144 dots/inch: prints at two thirds
+    write(new Uint8Array([0x80, 0x00]))
+
+    const ink = inkRects(rects)
+    // The text grid pass is still the only one on the line, at the left margin.
+    expect(ink).toHaveLength(1)
+    expect(Math.round(ink[0].x)).toBe(0)
+    expect(ink[0].w).toBeCloseTo(8, 1)
+  })
+
+  test("the blank column band that shifts a bold strike still moves the head", () => {
+    const rects = epsonSetup()
+    write(bytes("\x1b*\x04\x01\x00"))
+    write(new Uint8Array([0x80]))
+    write(bytes("\r"))
+    write(bytes("\x1b*\x02\x01\x00"))       // one blank column: the bold shift
+    write(new Uint8Array([0x00]))
+    write(bytes("\x1b*\x04\x01\x00"))       // the second strike, one column on
+    write(new Uint8Array([0x80]))
+
+    const ink = inkRects(rects)
+    expect(ink.map((r) => Math.round(r.x))).toEqual([0, 8])
+    expect(ink[0].y).toBeCloseTo(ink[1].y, 0)
+  })
+
+  test("a new line prints at the left margin again", () => {
+    const rects = epsonSetup()
+    write(bytes("\x1b*\x04\x01\x00"))
+    write(new Uint8Array([0x80]))
+    write(bytes("\r\n"))
+    write(bytes("\x1b*\x04\x01\x00"))
+    write(new Uint8Array([0x80]))
+
+    const ink = inkRects(rects)
+    expect(ink).toHaveLength(2)
+    expect(ink.map((r) => Math.round(r.x))).toEqual([0, 0])
+    expect(ink[1].y - ink[0].y).toBeCloseTo(64, 0)
+  })
+
+  // The v2.0 driver renders some lines more than once on the same line, and a
+  // second rendering that is not the bold strike continues the line: it is the
+  // bottom half of a glyph that does not fit in one band, printed under the rows
+  // that are already on the page.
+  test("a second rendering of the line continues it, one band lower", () => {
+    const rects = epsonSetup()
+    write(bytes("\x1b*\x04\x02\x00"))
+    write(new Uint8Array([0x80, 0x00]))
+    write(bytes("\r"))
+    write(bytes("\x1b*\x02\x01\x00"))       // one blank column: the bold shift
+    write(new Uint8Array([0x00]))
+    write(bytes("\x1b*\x04\x02\x00"))       // the other rendering, one column on
+    write(new Uint8Array([0x00, 0x80]))
+
+    const ink = inkRects(rects)
+    expect(ink).toHaveLength(2)
+    expect(Math.round(ink[1].x)).toBe(8)
+    expect(ink[1].y - ink[0].y).toBeCloseTo(64, 0)
   })
 })
