@@ -1026,6 +1026,24 @@ const FILLMODE_INIT = [
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf,
 ]
 
+// The row source is only latched from an Apple IIgs SHR refresh. A classic machine
+// driving a VidHD card hands over the same 200-entry array, but all zeros: no SHR row
+// was captured there, and the picture in the aux window is a VidHD one that must be
+// shown as-is. Treating that as "every row came from the IIe scanner" painted the whole
+// text page over the picture, which is what Total Replay's //e box art showed as
+// text-shaped stripes. Text rows only make sense when the refresh mixed both sources.
+export const shrRowSourceIsMixed = (rowMode: Uint8Array | undefined): boolean => {
+  if (!rowMode || rowMode.length < SHR_SOURCE_HEIGHT) return false
+  let hasShrRow = false
+  let hasIieRow = false
+  for (let y = 0; y < SHR_SOURCE_HEIGHT; y++) {
+    if (rowMode[y]) hasShrRow = true
+    else hasIieRow = true
+    if (hasShrRow && hasIieRow) return true
+  }
+  return false
+}
+
 // The VGC's scanner hands each scanline to either the SHR generator or the Mega II
 // one, so a IIgs raster program can mix the two modes inside a single field. The
 // XMAS Demo does exactly that: it drops $C029 bit 7 under the logo so its
@@ -1036,12 +1054,7 @@ const FILLMODE_INIT = [
 const drawIieTextRows = (hiddenContext: CanvasRenderingContext2D, colorMode: COLOR_MODE,
   backgroundCss?: string | null, foreground?: string | null) => {
   const rowMode = handleGetShrRowMode()
-  if (!rowMode || rowMode.length < SHR_SOURCE_HEIGHT) return
-  let hasIieRow = false
-  for (let y = 0; y < SHR_SOURCE_HEIGHT; y++) {
-    if (!rowMode[y]) { hasIieRow = true; break }
-  }
-  if (!hasIieRow) return
+  if (!shrRowSourceIsMixed(rowMode)) return
   const textPage = handleGetTextPage()
   if (textPage.length === 0 || textPage instanceof Uint16Array) return
 
