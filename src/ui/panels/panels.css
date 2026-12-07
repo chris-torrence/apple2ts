@@ -338,6 +338,17 @@ body.dark-mode .droplist-option {
   color: var(--text-color-dark);
 }
 
+/* Hover highlight for popup menu rows. Kept in CSS rather than an inline style so
+   it follows the theme: #ccc reads on the classic panel, but in dark mode it left
+   light text (#ddd) nearly unreadable on a light gray row. */
+.droplist-option.droplist-option-hover {
+  background-color: #ccc;
+}
+
+body.dark-mode .droplist-option.droplist-option-hover {
+  background-color: #5a5a5a;
+}
+
 .warning-div {
   position: absolute;
   width: 260px;

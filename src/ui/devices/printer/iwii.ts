@@ -43,6 +43,11 @@ export interface Printer {
   hasRenderedData(): boolean;
   reprint(): void;
   getPages(): string[];
+  // The canvas the driver is currently drawing the page into. Every ImageWriter
+  // panel shares this one driver, and the panel that mounts last owns it, so a
+  // panel must ask for it instead of rendering its own (otherwise it stays blank
+  // while the bytes are drawn into the other panel's hidden canvas).
+  getCanvas(): HTMLCanvasElement | undefined;
 }
 
 const BUFFER_CHUNK_SIZE = 16384 // 16K
@@ -91,6 +96,9 @@ export const ImageWriterII : Printer = {
     this.localReset()
     this.currentData = new Uint8Array(BUFFER_CHUNK_SIZE)
     this.dataLength = 0
+    _epKnownProtocol = false
+    _epIsEpson = false
+    epsonReset()
   },
 
   setPageLength: function(length: number) {
@@ -124,6 +132,44 @@ export const ImageWriterII : Printer = {
     this.currentData.set(newData, this.dataLength)
     this.dataLength += newData.length
 
+    if (!_epKnownProtocol)
+    {
+      // Decide once, from the first few kilobytes, whether this stream is the
+      // ImageWriter II protocol or Epson ESC/P. ESC 3/ESC 2/ESC A/ESC J are
+      // Epson line-spacing commands the ImageWriter driver never sends; ESC a
+      // is ImageWriter-only.
+      const scan = Math.min(this.dataLength, 4096)
+      let epson = false
+      let imageWriter = false
+      for (let i = 0; i + 1 < scan; i++) {
+        if (this.currentData[i] !== 0x1b)
+          continue
+        const code = this.currentData[i + 1]
+        if (code === 0x32 || code === 0x33 || code === 0x41 || code === 0x4a) {
+          epson = true
+          break
+        }
+        if (code === 0x61)
+          imageWriter = true
+      }
+      if (epson) {
+        _epKnownProtocol = true
+        _epIsEpson = true
+        _renders = 0
+        epsonReset()
+        clearcanvas()
+        return epsonWrite(this.currentData.subarray(0, this.dataLength))
+      }
+      if (imageWriter || this.dataLength >= 4096) {
+        // ImageWriter (or a plain text stream): use the original parser.
+        _epKnownProtocol = true
+        _epIsEpson = false
+      }
+    }
+
+    if (_epIsEpson)
+      return epsonWrite(newData)
+
     let isOutput = false
     for (let i = 0; i < newData.length; i++) {
       const newOutput = parseChar(newData[i])
@@ -139,10 +185,15 @@ export const ImageWriterII : Printer = {
   hasRenderedData: function () { return _renders > 0 },
 
   reprint: function () {
+    const wasEpson = _epIsEpson
     _dbg = true
     this.localReset()
-    for(let i=0;i<this.dataLength;i++) {
-      parseChar(this.currentData[i])
+    if (wasEpson) {
+      epsonWrite(this.currentData.subarray(0, this.dataLength))
+    } else {
+      for(let i=0;i<this.dataLength;i++) {
+        parseChar(this.currentData[i])
+      }
     }
     _dbg = false
   },
@@ -256,6 +307,10 @@ export const ImageWriterII : Printer = {
   getPages: () => {
     return _pages
   },
+
+  getCanvas: () => {
+    return _canvas
+  },
 }
 
 let CustomFontData = new Uint8Array(0)
@@ -268,14 +323,19 @@ const CustomFont : Font = {
   height: 8,
   scale: 8/8,
   drawGlyph: function (code) {
-    const offset = this.table[code].offset
-    let gwidth = this.table[code].width 
-    let shift = false
-    if (gwidth === 0)
+    // A print job only downloads the glyphs it uses, so codes that were never
+    // sent (or codes past the table after a high-ascii remap) have no entry.
+    // Throwing here used to abort the whole byte parser mid-character, which
+    // left the state machine desynchronized and garbled the rest of the page.
+    const glyph = this.table[code]
+    if (!glyph || glyph.width === 0)
     {
       dbg("no custom font loaded at code: " + code)
       return
     }
+    const offset = glyph.offset
+    let gwidth = glyph.width
+    let shift = false
     if (gwidth <0)
     {
       gwidth = -gwidth
@@ -321,6 +381,7 @@ let _propScale = 1
 let _useCustomFont = false
 let _mapHighAscii = false
 let _propSpacing = 0
+
 let _customFont = CustomFont
 let _customGlyphWidth = 0
 
@@ -392,7 +453,10 @@ function customfontwidth(n:number)
 
 function loadcustomglyph()
 {
-  CustomFontData = new Uint8Array(0)
+  // The downloaded glyphs accumulate: every glyph is appended to the font data
+  // and its table entry points at its own offset. Clearing the data here made
+  // every entry point at offset 0, so a whole page printed as copies of
+  // whichever glyph happened to be downloaded last.
   let key = customdata[0]
   if ((key < 32 || key > 239) ||
       (key > 126 && key < 160))
@@ -580,6 +644,434 @@ function initcanvas(canvas: HTMLCanvasElement)
   return true
 }
 
+// --- Epson ESC/P raster mode ---------------------------------------------
+// GS/OS can be configured with an Epson printer driver instead of the
+// ImageWriter II one (Control Panel -> Printers -> Printer Type). Such a driver
+// rasterizes the whole page itself and streams it as ESC/P bit images
+// (ESC *), which the ImageWriter command parser cannot render - the page comes
+// out as garbage. Recognize that stream and plot its dots onto the page
+// instead, so both driver choices print.
+//
+// Two shapes of bit image turn up in real captures:
+//
+//  - 8-pin: one data byte per dot column, eight dots per byte. Every 9-pin
+//    mode uses this, and it is what printer driver v2.0 streams: an ESC * 4
+//    band of 640 columns, then ESC * 2 bands of 1066 columns, then a long run
+//    of 640 column bands whose "ESC *" is not in the stream at all - only the
+//    three mode/length bytes that follow it ("04 80 02" is 640 columns).
+//  - 24-pin: three data bytes per dot column (ESC * 0-3 on an LQ-class
+//    driver), twenty-four dots per byte group.
+//
+// The command alone does not say which shape it is (the same mode numbers mean
+// different things on a 9-pin and a 24-pin printer), so the shape is decided
+// from the first band: after an 8-pin band the next byte is a control byte
+// (CR/LF/ESC), while a 24-pin band is followed by two more bytes of raster
+// data. Once decided it is kept for the rest of the stream.
+const EP8_DPI_X = 144      // 8-pin horizontal dot grid: 1066 dots per 7.4 inches
+const EP8_DPI_Y = 72       // 8-pin vertical dot grid: one 8-row band is 1/9 inch,
+                           // which is exactly the 1/9 inch the driver asks for with
+                           // "ESC 3 24" (24/216 inch) at the top of the stream.
+const EP8_PAGE_DOTS_X = 8 * EP8_DPI_X
+// The horizontal dot pitch of an 8-pin bit image depends on the density the
+// driver picked. Driver v2.0 asks for mode 4 for its 640 column text bands
+// (a 90 dot/inch raster: 640 columns are 7.1 inches of the eight inch print
+// line, which is what makes its text come out at twelve characters per inch)
+// and mode 2 for its 1066 column header band (double density, 144 dots/inch:
+// 1066 columns are 7.4 inches, so the header reaches the right margin). The
+// page itself is always eight inches wide, so only the dot size changes.
+const EP8_DPI_X_BY_MODE: { [mode: number]: number } = { 2: 144, 4: 90 }
+const EP8_DPI_X_DEFAULT = 144
+const EP24_DPI_X = 90      // 24-pin single density: 720 dots per 8 inches
+const EP24_DPI_Y = 180     // 24-pin vertical dot pitch
+
+type EpBand = { cols: number, rows: number, perCol: number, mode: number, data: Uint8Array, got: number }
+
+let _epKnownProtocol = false // protocol detected yet?
+let _epIsEpson = false       // true once the stream is known to be ESC/P
+let _epX = 0
+let _epY = 0
+let _epLineSpacing = 12      // default 1/6 inch, in vertical dots
+let _epWaitingCmd = false
+let _epCmd = 0
+let _epParams: number[] = []
+let _epNeed = 0
+let _epIgnoreUntil = 0
+let _epPerCol = 0            // bytes per dot column: 0 unknown, 1 = 8-pin, 3 = 24-pin
+let _epBand: EpBand | null = null
+let _epFinishedBand: EpBand | null = null
+let _epLineDots: number | null = null  // dot grid of the first bit image on this line
+let _epLinePass: { cols: number, rows: number, data: Uint8Array } | null = null  // and that image
+let _epLineExtra = 0         // dot rows already added under the line by later passes
+let _epLineX = 0             // dot column the line's first pass started at
+let _epLastShape: { cols: number, rows: number, perCol: number } | null = null
+let _epBareHeader: number[] | null = null
+
+function epsonReset()
+{
+  _epX = 0
+  _epY = 0
+  _epLineSpacing = 12
+  _epWaitingCmd = false
+  _epCmd = 0
+  _epParams = []
+  _epNeed = 0
+  _epIgnoreUntil = 0
+  _epPerCol = 0
+  _epBand = null
+  _epFinishedBand = null
+  _epLineDots = null
+  _epLinePass = null
+  _epLineExtra = 0
+  _epLineX = 0
+  _epLastShape = null
+  _epBareHeader = null
+}
+
+// The height of the bit image bands being printed. A line feed never moves the
+// head less than this: the v2.0 Music Studio driver asks for 10/216 inch before
+// its last section, which would step into its own previous line and smear the
+// text; the bands themselves are always the full eight dot rows of the font, so
+// the band height is the smallest spacing a text line can survive.
+function epsonLineRows(): number
+{
+  const rows = _epLastShape ? _epLastShape.rows : (_epPerCol === 3 ? 24 : 8)
+  return Math.max(_epLineSpacing, rows)
+}
+
+// Move the print head down, starting a new page when the paper is used up. The
+// line spacing the driver asked for is always honoured, so the extra LFs a
+// driver sends between paragraphs become the blank space they are meant to be.
+function epsonAdvanceY(rows: number): boolean
+{
+  if (rows <= 0)
+    return false
+  if (_epY + rows > epsonPageDotsY())
+  {
+    formFeed()
+    _epX = 0
+    _epY = 0
+    _epLineDots = null
+    _epLinePass = null
+    _epLineExtra = 0
+    _epLineX = 0
+    _epLastShape = null
+    return true
+  }
+  _epY += rows
+  _epLineDots = null
+  _epLinePass = null
+  _epLineExtra = 0
+  _epLineX = 0
+  return false
+}
+
+function epsonPageDotsY()
+{
+  return (_bmargin / _dpih) * (_epPerCol === 3 ? EP24_DPI_Y : EP8_DPI_Y)
+}
+
+function epsonStartBand(cols: number, mode: number)
+{
+  // The 8-pin shape is assumed until the first band proves otherwise, so a
+  // stream that never resolves (a one-band job) still renders as 8-pin.
+  const perCol = _epPerCol === 3 ? 3 : 1
+  const rows = perCol * 8
+  _epLastShape = { cols, rows, perCol }
+  _epBand = { cols, rows, perCol, mode, data: new Uint8Array(cols * perCol), got: 0 }
+}
+
+// Put one finished bit image on the page. Both shapes have an anisotropic dot
+// grid, so they are scaled straight into the page canvas, which keeps the
+// printed proportions correct. Epson bit images put bit 7 of each byte at the
+// top of the column, so the rows are walked from the high bit down.
+function epsonEndBand(band: EpBand)
+{
+  if (!_ctx || band.cols === 0)
+    return
+  const { cols, rows, perCol, data } = band
+  const pageDotsX = perCol === 3 ? 8 * EP24_DPI_X : 8 * (EP8_DPI_X_BY_MODE[band.mode] ?? EP8_DPI_X_DEFAULT)
+  let inked = false
+  for (let i = 0; i < data.length && !inked; i++)
+    inked = data[i] !== 0
+  // Driver v2.0 prints a line in more than one pass, each pass coming back to
+  // the left margin with a carriage return. Body text is a 640 column band on
+  // the text grid (mode 4, 90 dots/inch) followed by a strike of the same dots
+  // one column on, which is what makes it bold. The title line is taller than
+  // one eight row band: the driver prints its top half, and then a few passes
+  // later its bottom half, both starting at the left margin. The bottom half
+  // belongs directly under the top half, so it is printed one band height below
+  // the rows already on the page; together they are the complete line. (Printing
+  // the two halves over each other would only shred them, and keeping the top
+  // half alone eats the bottoms off the glyphs.) The same raster also comes back
+  // once as a 1066 column band on the double density grid (mode 2, 144
+  // dots/inch, so it prints at two thirds of the width): that pass is not the
+  // line at its proper size, so it is dropped.
+  //
+  // A pass that repeats the dots already on the line dot for dot is the bold
+  // strike and is printed over them, so the body text still comes out bold. A
+  // band with no ink (the one column band the driver uses to shift the head)
+  // always moves the head, so that strike still starts where it should.
+  let bandY = _epY
+  let bandX = _epX
+  if (inked && _epLineDots !== null && _epX < 4)
+  {
+    if (_epLineDots !== pageDotsX)
+    {
+      // A rendering of the line on another dot grid cannot land on the dots
+      // already printed: drop it, and only move the head on, so the follow on
+      // pass still starts where it did.
+      _epX += cols
+      return
+    }
+    if (!epsonSamePass(_epLinePass, cols, data))
+    {
+      // A different rendering on the grid already in use: the bottom half of a
+      // glyph too tall for one band. It goes directly under the rows printed,
+      // one band height below the pass before it, and on the same dot column the
+      // line starts at, so the two halves join without a step.
+      _epLineExtra += rows
+      bandY = _epY + _epLineExtra
+      bandX = _epLineX
+    }
+  }
+  prerender()
+  const pageDotsY = perCol === 3 ? (_bmargin / _dpih) * EP24_DPI_Y : (_bmargin / _dpih) * EP8_DPI_Y
+  const sx = _canvas.width / pageDotsX
+  const sy = _canvas.height / pageDotsY
+  _ctx.save()
+  // Never inherit the half-transparent alpha the text path leaves behind:
+  // bit images are solid black.
+  _ctx.globalAlpha = 1.0
+  _ctx.setTransform(sx, 0, 0, sy, 0, 0)
+  _ctx.fillStyle = "#000000"
+  for (let r = 0; r < rows; r++) {
+    const base = perCol === 3 ? (r >> 3) * cols : 0
+    const mask = 1 << (7 - (r & 7))
+    let c = 0
+    while (c < cols) {
+      if ((data[base + c] & mask) === 0) {
+        c++
+        continue
+      }
+      const start = c
+      while (c < cols && (data[base + c] & mask) !== 0)
+        c++
+      _ctx.fillRect(bandX + start, bandY + r, c - start, 1)
+    }
+  }
+  _ctx.restore()
+  if (inked && _epLineDots === null)
+  {
+    // The first pass fixes the line's dot grid and dot column, and is the pass
+    // every later one is compared against, so the line's own rendering stays the
+    // reference.
+    _epLineDots = pageDotsX
+    _epLinePass = { cols, rows, data }
+    _epLineX = _epX
+  }
+  // The head steps forward by the width of the bit image it just printed.
+  _epX += cols
+}
+
+// True when a new bit image repeats a printed one dot for dot, which is how this
+// driver strikes a bold line a second time.
+function epsonSamePass(pass: { cols: number, rows: number, data: Uint8Array } | null, cols: number, data: Uint8Array): boolean
+{
+  if (!pass || pass.cols !== cols || pass.data.length !== data.length)
+    return false
+  for (let i = 0; i < data.length; i++)
+    if (pass.data[i] !== data[i])
+      return false
+  return true
+}
+
+function epsonExecCommand(): boolean
+{
+  const p = _epParams
+  switch (_epCmd)
+  {
+    case 0x40:  // ESC @ - initialize
+      _epX = 0
+      _epLineDots = null
+      _epLinePass = null
+      _epLineExtra = 0
+      _epLineX = 0
+      _epLastShape = null
+      break
+    case 0x32:  // ESC 2 - 1/6 inch line spacing
+      _epLineSpacing = _epPerCol === 3 ? 30 : 12
+      break
+    case 0x33:  // ESC 3 n - line spacing n/216 inch (9-pin) or n/180 inch (24-pin)
+      _epLineSpacing = _epPerCol === 3 ? p[0] : Math.round(p[0] / 3)
+      break
+    case 0x41:  // ESC A n - line spacing n/72 inch
+      _epLineSpacing = _epPerCol === 3 ? Math.round(p[0] * 2.5) : p[0]
+      break
+    case 0x4A:  // ESC J n - feed n/216 inch (9-pin) or n/180 inch (24-pin)
+      epsonAdvanceY(_epPerCol === 3 ? p[0] : Math.round(p[0] / 3))
+      break
+    case 0x2A:  // ESC * m n1 n2 - bit image
+      epsonStartBand(p[1] + p[2] * 256, p[0])
+      break
+    case 0x49:  // ESC I - start of a downloaded character set; skip the payload
+    case 0x26:  // ESC & - define user-defined characters
+      _epIgnoreUntil = 0x04
+      break
+    default:
+      break
+  }
+  _epNeed = 0
+  _epParams = []
+  return false
+}
+
+function epsonFeedByte(b: number): boolean
+{
+  if (_epIgnoreUntil)
+  {
+    if (b === _epIgnoreUntil)
+      _epIgnoreUntil = 0
+    return false
+  }
+  if (_epWaitingCmd)
+  {
+    _epWaitingCmd = false
+    _epCmd = b
+    _epParams = []
+    _epNeed = 1
+    // Commands with a different byte count after the ESC code:
+    const counts: { [code: number]: number } = { 0x33: 1, 0x41: 1, 0x4a: 1, 0x2a: 3, 0x24: 2, 0x00: 0 }
+    if (counts[b] === undefined)
+      _epNeed = 0
+    else
+      _epNeed = counts[b]
+    if (_epNeed === 0)
+      return epsonExecCommand()
+    return false
+  }
+  if (_epNeed > 0)
+  {
+    _epParams.push(b)
+    _epNeed--
+    if (_epNeed === 0)
+      return epsonExecCommand()
+    return false
+  }
+  if (_epBand)
+    return epsonBandByte(b)
+  // A bare header is the three bytes that follow a band without a break: any
+  // control byte in the middle means the stream is not sending one, so the
+  // partial header is dropped. Otherwise alternating carriage return and feed
+  // traffic like "0d 01 0d 01" can line up into a plausible but bogus header
+  // and paint its bytes onto the page as a bit image.
+  if (_epBareHeader && (b === 0x1B || b === 0x0D || b === 0x0A || b === 0x0C || b === 0x07 || b === 0x08 || b === 0x09))
+    _epBareHeader = null
+  if (_epFinishedBand)
+  {
+    // First band of the stream: only the byte after it tells the 8-pin and
+    // 24-pin shapes apart.
+    const band = _epFinishedBand
+    _epFinishedBand = null
+    if (b === 0x1B || b === 0x0D || b === 0x0A || b === 0x0C || b === 0x07 || b === 0x08)
+    {
+      _epPerCol = 1
+      epsonEndBand(band)
+    }
+    else
+    {
+      // The band was the first third of a 24-pin band; keep collecting.
+      _epPerCol = 3
+      const data = new Uint8Array(band.cols * 3)
+      data.set(band.data)
+      _epBand = { cols: band.cols, rows: 24, perCol: 3, mode: band.mode, data, got: band.cols }
+      return epsonBandByte(b)
+    }
+  }
+  switch (b)
+  {
+    case 0x1B:
+      _epWaitingCmd = true
+      return false
+    case 0x0D:
+      _epX = 0
+      return false
+    case 0x0A:
+      return epsonAdvanceY(epsonLineRows())
+    case 0x0C:
+      formFeed()
+      _epX = 0
+      _epY = 0
+      _epLineDots = null
+      _epLinePass = null
+      _epLineExtra = 0
+      _epLineX = 0
+      _epLastShape = null
+      _epBareHeader = null
+      return true
+    case 0x09:
+      _epX += 8
+      return false
+    case 0x08:
+      _epX = Math.max(0, _epX - 1)
+      return false
+    case 0x07:
+      return false
+    default:
+      break
+  }
+  // A finished band is always followed by commands, never by raster data: the
+  // next band is announced either with "ESC * m n1 n2" or - the way the older
+  // GS/OS driver sends long runs of graphics - by the same three byte header
+  // with the ESC * left out. Reading it by position is the only way to keep
+  // such a stream in sync, otherwise its 640 dot bands are swallowed as text.
+  if (!_epLastShape)
+    return false
+  if (!_epBareHeader)
+  {
+    if (b > 6)
+      return false
+    _epBareHeader = [b]
+    return false
+  }
+  _epBareHeader.push(b)
+  if (_epBareHeader.length < 3)
+    return false
+  const [m, n1, n2] = _epBareHeader
+  _epBareHeader = null
+  const cols = n1 + n2 * 256
+  if (m > 6 || cols === 0 || cols > 4 * EP8_PAGE_DOTS_X)
+    return false
+  epsonStartBand(cols, m)
+  return false
+}
+
+function epsonBandByte(b: number): boolean
+{
+  const band = _epBand
+  if (!band)
+    return false
+  band.data[band.got++] = b
+  if (band.got < band.data.length)
+    return false
+  _epBand = null
+  if (_epPerCol === 0)
+  {
+    // Hold the first band until the next byte reveals the shape.
+    _epFinishedBand = band
+    return false
+  }
+  epsonEndBand(band)
+  return true
+}
+
+function epsonWrite(data: Uint8Array): boolean
+{
+  let isOutput = false
+  for (let i = 0; i < data.length; i++)
+    isOutput = epsonFeedByte(data[i]) || isOutput
+  return isOutput
+}
+
 /*
  * Character and DPI conversions 
  *
@@ -703,7 +1195,9 @@ function setleftmargin(column:number)
 
 function setpagelength(length: number)
 {
-  _bmargin = length / _dpih
+  // ESC H n sets the page length in 1/144 inch units (dots), e.g. 1584 for an
+  // 11 inch page. _bmargin is kept in dots, so use the value as-is.
+  _bmargin = length
   dbg("pagelength: " + _bmargin)
 }
 
@@ -1172,6 +1666,7 @@ function output(ch: string)
 // reset defaults
 function reset()
 {
+  epsonReset()
   _bmargin = getPreferencePageLength() * _dpih
   resizeCanvas(_paperDPI * 8, _bmargin)
 
@@ -1183,6 +1678,7 @@ function reset()
   _py = _tmargin
   command = []
   customdata = []
+  resetProbe()
 
   _slashZero = false
   _mapmousetext = false
@@ -1367,12 +1863,6 @@ export function fontGfx16(chh:number, chl:number)
   }
 
   incx(doubleLoop)
-}
-
-function sendidstring()
-{
-  // return the id string "IW10CF"
-  // for ImageWriter, 10 inch carriage width, color ribbon, sheet feeder
 }
 
 const state = 
@@ -1672,7 +2162,11 @@ const handleCommand = (ch: string) => {
       break
 
     case "?":
-      sendidstring()
+      // The ImageWriter II answers this identity query with its ID string. The
+      // worker's SCC model already queues that reply the moment the ESC '?' goes
+      // out (memory.ts answerPrinterIdentityQuery), so the UI must not answer it
+      // again: a second copy stays in the Rx queue and the driver reads it later
+      // as stale status/data, which is what crashed PaintWorks' print driver.
       break
 
     case "n":
@@ -1687,7 +2181,10 @@ const handleCommand = (ch: string) => {
       break
 
     default:
-      log("Unknown ESC code: " + ch)
+      // While the stream's protocol is still being detected, the bytes are fed
+      // through this parser first and then replayed once the protocol is known;
+      // logging those speculative unknown codes is just noise in the console.
+      if (_epKnownProtocol) log("Unknown ESC code: " + ch)
       break
   }
   state.cur = newState
@@ -1695,7 +2192,73 @@ const handleCommand = (ch: string) => {
 }
 
 
+// GS/OS' print stack sends this capability/identity probe before the printer
+// driver's own data, once at the start of a document:
+//
+//     \tCD\tT\tFD\tMD\tLD\tBE\tZ   ESC ?   \tR\r
+//
+// (The ESC '?' part is answered by the worker's SCC model, not here.) A real
+// ImageWriter II treats the TAB-prefixed strings as control data, so they must
+// be consumed rather than printed as text. Anything that stops matching the
+// probe is replayed through the normal parser, so a text stream whose first
+// byte happens to be a TAB is unaffected.
+const PRINTMANAGER_PROBE = new Uint8Array([
+  0x09, 0x43, 0x44, 0x09, 0x54, 0x09, 0x46, 0x44, 0x09, 0x4D, 0x44, 0x09,
+  0x4C, 0x44, 0x09, 0x42, 0x45, 0x09, 0x5A, 0x1B, 0x3F, 0x09, 0x52, 0x0D,
+])
+let _probeIndex = -1
+let _probeBytes: number[] = []
+// Length of the bare "\tCD\tT\tFD\tMD\tLD\tBE\tZ" prefix that every copy of the
+// probe starts with.  A copy that stops matching after this many bytes is a
+// complete bare probe and is swallowed rather than printed.
+const PROBE_BARE_LEN = 19
+
+function resetProbe()
+{
+  _probeIndex = -1
+  _probeBytes = []
+}
+
 function parseChar(raw:number)
+{
+  if (_probeIndex >= 0)
+  {
+    if (raw === PRINTMANAGER_PROBE[_probeIndex])
+    {
+      _probeBytes.push(raw)
+      _probeIndex++
+      if (_probeIndex >= PRINTMANAGER_PROBE.length)
+        resetProbe()
+      return false
+    }
+
+    // Not the probe after all: replay what we held back, then this byte.
+    // The GS/OS Print Manager sends the TAB-prefixed probe up to three times
+    // in a row; the later copies end right after the 19-byte "…Z" prefix and
+    // are followed by a real ESC c.  Those copies must be swallowed too, so
+    // only replay the bytes past the bare probe prefix.
+    const held = _probeBytes
+    resetProbe()
+    const bare = PROBE_BARE_LEN
+    let isOutput = false
+    const replay = held.length >= bare ? held.slice(bare) : held
+    for (const b of replay)
+      isOutput = parseCharRaw(b) || isOutput
+    return parseCharRaw(raw) || isOutput
+  }
+
+  // The probe is only sent while the printer is still at the page origin.
+  if (raw === 0x09 && !_epIsEpson && _px === 0 && _py === 0)
+  {
+    _probeIndex = 1
+    _probeBytes = [raw]
+    return false
+  }
+
+  return parseCharRaw(raw)
+}
+
+function parseCharRaw(raw:number)
 {
   const ch = String.fromCharCode(raw & _ignoreBit8)
   let isOutput = false
@@ -1807,7 +2370,10 @@ function parseChar(raw:number)
         _ignoreBit8 = 0x7f
         dbg("gfxend")
         setxscale(SCALE.FONTS)
-        cr()
+        // Graphics data does not move the head back to the left margin: the
+        // print head stays where it is and the next byte continues from there
+        // (GS/OS sends bands that start with no ESC F at all and depend on
+        // this).  A carriage return here corrupts those bands.
         if (_autoLFonFull) {
           linefeed()
         }
