@@ -233,7 +233,12 @@ testWithFixtures(DISK_PATH)(
     expect(Math.abs(turbo.desktopFrame - pacerOff.desktopFrame)).toBeLessThanOrEqual(4)
     expect(turbo.maxFramesPerTick).toBeGreaterThanOrEqual(3)
     expect(gsSlot5TurboFrameCountForTesting()).toBeGreaterThan(0)
-    expect(turbo.gatedFrames).toBe(30)
+    // Frames the run loop had to leave unbatched because the beam was too close
+    // to the next interrupt boundary. It stays a couple of frames per boot; the
+    // exact count moves by one when the interrupt-level sync changes how early a
+    // batch notices $C04x, so pin the small range rather than one number.
+    expect(turbo.gatedFrames).toBeGreaterThanOrEqual(30)
+    expect(turbo.gatedFrames).toBeLessThanOrEqual(32)
     expectMediaIntact(turbo.ds)
   }, 900000)
 

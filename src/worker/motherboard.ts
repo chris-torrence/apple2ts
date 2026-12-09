@@ -28,9 +28,12 @@ import { memory, memGet, getTextPage, getHires, memoryReset,
   getZeroPage,
   getShrCompletedDisplay,
   getShrRowMode,
+  getShrLinePalettes,
   getBorderDisplay,
   isIigsShrFrameActive,
-  captureShrBeamLine,
+  captureShrLineStart,
+  captureShrLinePalettePair,
+  captureShrLinePixels,
   beginShrFrame,
   resetShrBeamFrame,
   memSet,
@@ -58,6 +61,8 @@ import { memory, memGet, getTextPage, getHires, memoryReset,
   iigsSignalScanline,
   iigsShrScanlineAtBeam,
   iigsInterruptPending,
+  iigsIrqLevelChanged,
+  iigsIrqMarkDirty,
   iigsInitInterrupts,
   iigsClearInterrupts,
 
@@ -163,6 +168,18 @@ export const VIDEO_CYCLES_PER_LINE = 65
 export const VIDEO_CYCLES_PER_FRAME = VIDEO_CYCLES_PER_LINE * 262 // 17030, one NTSC refresh
 // The VBL rows (192-261) open our refresh, exactly 70 scanlines long.
 export const VBL_VIDEO_CYCLES = VIDEO_CYCLES_PER_LINE * 70
+// The VGC fetches an SHR scanline in three passes (gssquared VideoScannerIIgs):
+// the SCB at hc 6, the 16 palette words as four-byte pairs across hc 7..14, and
+// the pixels from hc 25 on. The capture below follows that schedule instead of
+// sampling the whole line at one instant: a 3200-colour program rewrites a
+// band's palette table while the beam is inside the field, so a sample taken at
+// the end of the fetch window still reads entries the real VGC had already
+// latched (and pixels a whole pass early), which showed DreamGrafix's 3200
+// pictures with wrong-coloured bands at 14.3 MHz.
+export const SHR_SCB_FETCH_VIDEO_CYCLES = 6
+// One entry per fetch pass: SCB first, then palette pairs 0..7 (hc 7..14), then
+// the pixel bytes at hc 25. The pass number indexes this table.
+export const SHR_FETCH_PASS_HC = [6, 7, 8, 9, 10, 11, 12, 13, 14, 25] as const
 let iigsBeamPos = 0 // video cycles into the current refresh, 0 <= pos < 17030
 let iigsBeamFrames = 0 // refreshes the beam has finished (frame numbering)
 export const getIigsBeamPos = () => iigsBeamPos
@@ -215,6 +232,12 @@ let ensoniqScratch = new Int16Array(2048 * 2)
 // call). Guard it, and defer an $E1 rate re-base until generation finishes.
 let ensoniqCatchUpBusy = false
 let ensoniqRebasePending = false
+// Beam position (video cycles into the refresh) of the last periodic DOC
+// catch-up. The DOC's sample clock is the 14 MHz beam, so one catch-up per a
+// few video cycles is the same march as one per instruction: a video cycle is
+// ~1 us, and a single 44.1 kHz sample spans ~23 of them. See ensoniqCatchUp.
+let ensoniqCatchUpBeam = -1
+const ENSONIQ_CATCHUP_BEAM_STEP = 16
 
 export const getIigsVideoClock = () => iigsVideoClock
 // Test-only readback of the SHR captured-row boundary. Production code only
@@ -269,6 +292,7 @@ export const resetIigsVideoClock = (preserveShrFrame = false) => {
   ensoniqScratch.fill(0)
   ensoniqCatchUpBusy = false
   ensoniqRebasePending = false
+  ensoniqCatchUpBeam = -1
 }
 // $C02E/$C02F are a pure function of the beam position inside a refresh, so
 // pinning the frame layout the CPU sees means being able to place the beam at a
@@ -1837,6 +1861,7 @@ export const getExternalMachineState = () => {
     showDebugTab: showDebugTab,
     shr: getShrCompletedDisplay(),
     shrRowMode: getShrRowMode(),
+    shrPalettes: getShrLinePalettes(),
     // The IIgs border is painted by software writing $C034 at dot-timed positions,
     // so a demo's marquee is a raster pattern that only exists in these samples.
     border: getBorderDisplay(),
@@ -1912,7 +1937,35 @@ const doAdvance6502 = () => {
   }
   let cycleTotal = 0
   let currentLine = -1
+  // IIgs SHR row whose bytes the beam is about to fetch, the video cycle where
+  // its scanline starts, and which fetch pass has been taken for it (see
+  // SHR_FETCH_PASS_HC).
+  let pendingShrRow = -1
+  let pendingShrRowAt = 0
+  let pendingShrStage = 0
+  let currentVblLine = -1
   let cachedSpeedMode = -999
+  // Fetch-pass driver for the IIgs SHR capture: pass 0 latches the SCB, passes
+  // 1..8 latch the palette pairs the SCB's slot selects, and pass 9 takes the
+  // pixel bytes. Each runs when the beam reaches its hc (see SHR_FETCH_PASS_HC),
+  // which is the schedule the real VGC uses - not one snapshot for the whole row.
+  const runPendingShrPass = () => {
+    const pass = pendingShrStage++
+    if (pass === 0) {
+      captureShrLineStart(pendingShrRow)
+    } else if (pass < SHR_FETCH_PASS_HC.length - 1) {
+      captureShrLinePalettePair(pendingShrRow, pass - 1)
+    } else {
+      captureShrLinePixels(pendingShrRow)
+      pendingShrRow = -1
+    }
+  }
+  // Finish the passes of a row the beam has already left. Only reachable if a
+  // whole line passed between two checks (a clock change mid-frame); reading it
+  // late is the same picture the old one-shot capture produced.
+  const flushPendingShrRow = () => {
+    while (pendingShrRow >= 0 && pendingShrStage < SHR_FETCH_PASS_HC.length) runPendingShrPass()
+  }
 
   // ---- Ensoniq DOC catch-up (interleaved sample generation) ----
   // gssquared's ensoniq_catch_up ties ES5503 sample generation (and therefore
@@ -1951,6 +2004,32 @@ const doAdvance6502 = () => {
   let vblCycles = Math.round((4550 / 17030) * frameCycles)
   let cyclesPerLine = ((frameCycles - vblCycles) / 192) || 1
   let cachedSlowMode = isIigsSlowMode()
+  // CPU cycles since the host/device housekeeping calls last ran. Those calls
+  // only read cycleCount when they execute, so running them once per few dozen
+  // cycles keeps their state identical while removing five calls per instruction.
+  // The instruction itself, cycleCount, the beam position and the SHR fetch schedule
+  // all stay per-instruction, so guest-visible timing is unchanged.
+  // 32 CPU cycles is ~11 microseconds of guest time at 2.8 MHz and ~2.2 at
+  // 14.3 MHz - well under a scanline at either setting.
+  const housekeepingCycles = 32
+  // Instruction batching (see the 65816 block below). MAX_BATCH_BEAM_SKEW is how
+  // far the guest-visible beam may run ahead of the CPU inside one batch, in
+  // video cycles; batching only pays off once a video cycle is worth enough CPU
+  // cycles, so slower clocks keep the exact single-instruction path. Four video
+  // cycles (0.19 us) is the widest skew that still reproduces DreamGrafix
+  // per-line palettes byte for byte: wider batches start moving the SHR fetch
+  // passes and the VGC scanline interrupt off their hardware time.
+  const MAX_BATCH_BEAM_SKEW = 4
+  const MAX_INSTRUCTION_BATCH = 16
+  // Below this CPU clock a video cycle buys fewer than MIN_BATCH_CPU_CYCLES
+  // instruction cycles, so a batch could not even hold one instruction.
+  const MIN_BATCH_CPU_CYCLES = 12
+  // Longest 65816 instruction plus interrupt entry; the batch cap subtracts this
+  // so the last instruction cannot carry the beam across a hardware boundary.
+  const MAX_INSTRUCTION_CYCLES = 12
+  let batchingEnabled = false
+  let sinceHousekeeping = housekeepingCycles
+  batchingEnabled = isIIgs && 1 / Math.max(beamStep, 1e-9) >= MIN_BATCH_CPU_CYCLES
   // Machine time this call has run, in video cycles. The refresh budget is
   // counted here rather than on iigsVideoClock so it is independent of how the
   // guest drives the speed latch mid-frame.
@@ -1968,6 +2047,7 @@ const doAdvance6502 = () => {
   for (;;) {
     let cycles = 0
     let delaySkipped = false
+    let housekeepingDue = false
     // The 5.25" loader timer: fast-forward the pure CPU delay instead of
     // executing its nested counter loops. Recognised by PC low byte here and
     // matched byte-for-byte against live RAM inside advanceGsAztecDelay(), so
@@ -2004,22 +2084,59 @@ const doAdvance6502 = () => {
       s6502.cycleCount += cycles
       cycleTotal += cycles
     } else if (!delaySkipped) {
-      // Batch 8 instructions between the per-batch housekeeping below (VBL
-      // lines, floppy motor, conditional input, IRQ polarity, VIA timers).
-      // Those checks only need sub-scanline resolution, so running them every
-      // single instruction was pure overhead Ã¢â‚¬â€ the run loop body showed 11%
-      // self time in the V8 profile.
-      for (let bi = 0; bi < 1; bi++) {
-        cycles = cpu.processInstruction(traceCb)
-        if (cycles < 0) break
-        // The classic CPU writes s6502.cycleCount inside processInstruction(),
-        // so advancing it again here doubled the Apple II clock (~2.03 MHz at
-        // the Normal setting). The 65816 returns cycles without writing them
-        // and still needs the run-loop advance.
-        if (isIIgs) s6502.cycleCount += cycles
-        cycleTotal += cycles
+      // Run the 65816 in a small batch of instructions per pass instead of one:
+      // the per-pass tail below (beam bookkeeping, IRQ line, DOC catch-up, frame
+      // hooks) does not have to run for every instruction. The batch is capped in
+      // *video cycles* so the guest never observes a beam more than
+      // MAX_BATCH_BEAM_SKEW cycles ahead of the CPU, and it stops just short of
+      // the next line boundary or pending SHR fetch pass so those still land on
+      // their exact hardware time. Every instruction still advances
+      // s6502.cycleCount, so device I/O inside the batch reads the exact cycle
+      // count. Slower clocks keep one instruction per pass: there the video-cycle
+      // budget is under a single instruction's worth of CPU cycles.
+      if (batchingEnabled) {
+        const hcToLine = VIDEO_CYCLES_PER_LINE - (iigsBeamPos % VIDEO_CYCLES_PER_LINE)
+        let hcBudget = Math.min(hcToLine, MAX_BATCH_BEAM_SKEW)
+        if (pendingShrRow >= 0) {
+          const passHc = pendingShrRowAt + SHR_FETCH_PASS_HC[pendingShrStage] - iigsBeamPos
+          if (passHc >= 0 && passHc < hcBudget) hcBudget = passHc
+        }
+        let batchCapCycles = hcBudget / Math.max(beamStep, 1e-9) - MAX_INSTRUCTION_CYCLES
+        if (batchCapCycles < 1) batchCapCycles = 1
+        if (cyclesToRun > 0) {
+          const remaining = cyclesToRun - (s6502.cycleCount - cycleToRunStart)
+          if (remaining < batchCapCycles) batchCapCycles = Math.max(1, remaining)
+        }
+        let batchCycles = 0
+        let batchStopped = false
+        for (let bi = 0; bi < MAX_INSTRUCTION_BATCH && batchCycles < batchCapCycles; bi++) {
+          cycles = cpu.processInstruction(traceCb)
+          if (cycles < 0) { batchStopped = true; break }
+          // The classic CPU writes s6502.cycleCount inside processInstruction(),
+          // so advancing it again here doubled the Apple II clock (~2.03 MHz at
+          // the Normal setting). The 65816 returns cycles without writing them,
+          // so the run loop advances it per instruction.
+          if (isIIgs) s6502.cycleCount += cycles
+          cycleTotal += cycles
+          batchCycles += cycles
+        }
+        cycles = batchStopped ? -1 : batchCycles
+        sinceHousekeeping += cycles > 0 ? cycles : 0
+      } else {
+        // One instruction per pass (slow clocks). The host/device housekeeping
+        // below runs on the housekeeping cadence instead of on every instruction:
+        // those checks only need sub-scanline resolution.
+        for (let bi = 0; bi < 1; bi++) {
+          cycles = cpu.processInstruction(traceCb)
+          if (cycles < 0) break
+          if (isIIgs) s6502.cycleCount += cycles
+          cycleTotal += cycles
+        }
+        sinceHousekeeping += cycles
       }
-      if (isIIgs) processCycleCountCallbacks()
+      housekeepingDue = sinceHousekeeping >= housekeepingCycles
+      if (housekeepingDue) sinceHousekeeping = 0
+      if (isIIgs && housekeepingDue) processCycleCountCallbacks()
       if (cycles < 0) break
     }
     // Advance the machine timeline by the CPU cycles this instruction consumed.
@@ -2038,18 +2155,22 @@ const doAdvance6502 = () => {
     // Floppy motor-off delay, measured in CPU cycles so it stays locked to the
     // emulated machine's clock rather than to wall time. See stopMotor() in
     // devices/diskdata.ts.
-    processFloppyMotorTimeout()
-    if (!checkConditionalInputStop()) advanceKeySequence()
-    if (advanceConditionalInputSequence()) {
+    if (housekeepingDue) {
+      processFloppyMotorTimeout()
+      if (!checkConditionalInputStop()) advanceKeySequence()
+    }
+    if (housekeepingDue && advanceConditionalInputSequence()) {
       doSetRunMode(RUN_MODE.PAUSED, false, undefined, {reason: "input-sequence"})
       break
     }
     if (cycles < 0) break
-    if (cachedSpeedMode !== speedMode || cachedSlowMode !== isIigsSlowMode()) {
+    if (cachedSpeedMode !== speedMode ||
+        (housekeepingDue && cachedSlowMode !== isIigsSlowMode())) {
       cachedSpeedMode = speedMode
       cachedSlowMode = isIigsSlowMode()
       frameCycles = isIIgs ? getIigsCpuCyclesPerRefresh() : 17030
       beamStep = isIIgs ? VIDEO_CYCLES_PER_FRAME / Math.max(1, frameCycles) : 0
+      batchingEnabled = isIIgs && 1 / Math.max(beamStep, 1e-9) >= MIN_BATCH_CPU_CYCLES
       vblCycles = Math.round((4550 / 17030) * frameCycles)
       cyclesPerLine = ((frameCycles - vblCycles) / 192) || 1
     }
@@ -2088,6 +2209,25 @@ const doAdvance6502 = () => {
           }
         }
       }
+      // The VGC scans SHR rows 192-199 right after row 191, i.e. while $C02E reads
+      // $E0-$E3 - inside our VBL window (VBL line i reads $1C0+i, so line i's
+      // counter is the counter of hardware row 192+i). A raster-syncing guest
+      // writes those rows when it sees that counter, so capture them here rather
+      // than stretching 200 rows over the 192 visible lines.
+      if (isIIgs) {
+        const tailLine = Math.floor(cycleInFrame / lineLength)
+        if (tailLine !== currentVblLine && tailLine < 8) {
+          currentVblLine = tailLine
+          const row = 192 + tailLine
+          if (SWITCHES.NEWVIDEO.isSet && iigsShrScanlineAtBeam(row)) {
+            iigsSignalScanline()
+          }
+          flushPendingShrRow()
+          pendingShrRow = row
+          pendingShrRowAt = tailLine * lineLength
+          pendingShrStage = 0
+        }
+      }
     } else {
       endVBL()
       // 192 visible lines fill the frame after the VBL window. On the IIgs the
@@ -2097,10 +2237,16 @@ const doAdvance6502 = () => {
       if (line !== currentLine && line < 192) {
         currentLine = line
         exportMemoryToHiresLine(line)
-        // IIgs: patch the displayed SHR picture for the lines this beam position
-        // covers, so what the screen shows is what the guest had drawn as the
-        // beam got there - not whatever memory looks like at one instant.
-        if (isIIgs) captureShrBeamLine(line)
+        // IIgs: patch the displayed SHR picture for this line, so what the screen
+        // shows is what the guest had drawn as the beam got there - not whatever
+        // memory looks like at one instant. The line's bytes (pixels, SCB and the
+        // palette slot it selects) are sampled together once it starts.
+        if (isIIgs) {
+          flushPendingShrRow()
+          pendingShrRow = line
+          pendingShrRowAt = vblEnd + line * lineLength
+          pendingShrStage = 0
+        }
         // IIgs SHR scanline interrupt: gssquared's VideoScannerIIgs raises the
         // VGC scanline IRQ while scanning a line whose SCB has bit 6 set. GS/OS
         // uses it to time its cursor draw/erase to the cursor's row, so without
@@ -2111,13 +2257,29 @@ const doAdvance6502 = () => {
         }
       }
     }
+    // The VGC fetches a scanline in passes: SCB, then the palette pairs, then the
+    // pixels (SHR_FETCH_PASS_HC). Run whichever pass the beam has reached; an
+    // instruction can straddle several passes at the slow clock, so catch up.
+    if (isIIgs && pendingShrRow >= 0) {
+      while (pendingShrStage < SHR_FETCH_PASS_HC.length &&
+             cycleInFrame - pendingShrRowAt >= SHR_FETCH_PASS_HC[pendingShrStage]) {
+        runPendingShrPass()
+      }
+    }
     // The IIgs IRQ line is level-driven by $C046 bit 7 ("a source is pending
     // AND enabled"), not latched. Re-evaluate it every instruction rather than
     // only inside the VBL window: as soon as the handler acknowledges via
     // $C047 the line drops. Sampling it only during VBL let a stale
     // cpu.irqPending survive across VBL windows and fire a spurious IRQ the
     // next time the I flag was cleared, which derailed the GS/OS boot.
-    if (isIIgs) {
+    //
+    // The batch/housekeeping loop only gets here every 32 CPU cycles, which is
+    // 11.4 us at 2.8 MHz - 18% of a scanline. The VGC's own sources (VBL and
+    // the SCB bit 6 scanline interrupt) and the guest's $C023/$C041/$C047/
+    // $C02E writes flag their changes through iigsIrqLevelChanged(), so a
+    // raster program that times its palette sweep off the scanline interrupt
+    // sees the line on the scanline, not up to a line and a half late.
+    if (isIIgs && (housekeepingDue || iigsIrqLevelChanged())) {
       if (iigsInterruptPending()) {
         cpu.irq?.()
       } else {
@@ -2127,7 +2289,12 @@ const doAdvance6502 = () => {
     // Ensoniq: catch the DOC march up to the elapsed emulated time so halt
     // IRQs fire mid-refresh and the driver can re-key the timer oscillator
     // before the next catch-up (see the block comment at ensoniqCatchUp).
-    if (isIIgs) ensoniqCatchUp()
+    if (isIIgs && (iigsBeamPos < ensoniqCatchUpBeam ||
+        iigsBeamPos - ensoniqCatchUpBeam >= ENSONIQ_CATCHUP_BEAM_STEP)) {
+      ensoniqCatchUpBeam = iigsBeamPos
+      ensoniqCatchUp()
+      iigsIrqMarkDirty()
+    }
     // Apple IIgs mouse: converge the guest's cursor on the host pointer once
     // per emulated frame (gssquared does the same from its frame hook). Doing
     // it per instruction would hammer the ADB; per frame is plenty because the

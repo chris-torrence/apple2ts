@@ -304,14 +304,30 @@ const sccRxDequeue = (channel: number) => {
 
 let vgcIntReg = 0 // $C023: bit 0: ext int en, bit 1: scanline en, bit 2: 1-sec en, bit 5: scanline asserted, bit 6: 1-sec asserted, bit 7: vgc irq asserted
 
-export const iigsSignalVbl = () => { vblPending = true }
-export const iigsSignalQuarterSecond = () => { quarterSecondPending = true }
+// Latency of a raised/acknowledged IIgs IRQ source. The run loop used to
+// re-evaluate the level-driven $C046 line after every instruction; the batch
+// loop only re-evaluates it on its 32-CPU-cycle housekeeping tick, which is
+// 11.4 us at 2.8 MHz - 18% of a scanline. Raster-synced software (DreamGrafix
+// 3200-colour writes each line's palette inside that line's own budget) needs
+// the scanline IRQ to arrive on the scanline, so the sources themselves flag
+// their changes and the loop resyncs the line immediately after them.
+let iigsIrqLevelDirty = true
+export const iigsIrqMarkDirty = (): void => { iigsIrqLevelDirty = true }
+export const iigsIrqLevelChanged = (): boolean => {
+  if (!iigsIrqLevelDirty) return false
+  iigsIrqLevelDirty = false
+  return true
+}
+
+export const iigsSignalVbl = () => { vblPending = true; iigsIrqLevelDirty = true }
+export const iigsSignalQuarterSecond = () => { quarterSecondPending = true; iigsIrqLevelDirty = true }
 export const iigsSignalOneSecond = () => {
   vgcIntReg |= 0x40 // Bit 6 = 1-sec asserted
   if (vgcIntReg & 0x04) { // Bit 2 = 1-sec enable
     vgcIntReg |= 0x80
   }
   iigsRegisters[0x23] = vgcIntReg
+  iigsIrqLevelDirty = true
 }
 export const iigsSignalScanline = () => {
   vgcIntReg |= 0x20 // Bit 5 = scanline asserted
@@ -319,6 +335,7 @@ export const iigsSignalScanline = () => {
     vgcIntReg |= 0x80
   }
   iigsRegisters[0x23] = vgcIntReg
+  iigsIrqLevelDirty = true
 }
 export const iigsGetVblPending = () => vblPending
 export const iigsClearInterrupts = () => {
@@ -334,6 +351,7 @@ export const iigsClearInterrupts = () => {
   sccPrevTxByte[0] = -1
   sccPrevTxByte[1] = -1
   vgcIntReg = 0
+  iigsIrqLevelDirty = true
   iigsRegisters[0x23] = 0;
   (globalThis as any).cpu?.clearIrq?.()
 }
@@ -352,6 +370,7 @@ export const iigsGetVgcSaveState = (): IIGSVGCSaveState => ({
 })
 
 export const iigsRestoreVgcSaveState = (state: IIGSVGCSaveState | undefined) => {
+  iigsIrqLevelDirty = true
   if (state) {
     vgcIntReg = state.vgcIntReg
     vblPending = state.vblPending
@@ -1720,6 +1739,7 @@ const memGetSoftSwitch = (addr: number): number => {
                   vgcIntReg &= ~0x80
               }
               iigsRegisters[0x23] = vgcIntReg
+              iigsIrqLevelDirty = true
               if (!iigsInterruptPending()) {
                   (globalThis as any).cpu?.clearIrq?.()
               }
@@ -2180,6 +2200,7 @@ const memSetSoftSwitch = (addr: number, value: number) => {
                     vgcIntReg &= ~0x80
                 }
                 iigsRegisters[0x23] = vgcIntReg
+                iigsIrqLevelDirty = true
                 if (!iigsInterruptPending()) {
                     (globalThis as any).cpu?.clearIrq?.()
                 }
@@ -2327,6 +2348,7 @@ const memSetSoftSwitch = (addr: number, value: number) => {
 
             case 0xC041: // INTEN
                 iigsRegisters[0x41] = value & 0x1F
+                iigsIrqLevelDirty = true
                 if (!iigsInterruptPending()) {
                     (globalThis as any).cpu?.clearIrq?.()
                 }
@@ -2337,6 +2359,7 @@ const memSetSoftSwitch = (addr: number, value: number) => {
                 quarterSecondPending = false;
                 (globalThis as any).__c047Writes = ((globalThis as any).__c047Writes || 0) + 1
                 iigsRegisters[0x47] = value
+                iigsIrqLevelDirty = true
                 if (!iigsInterruptPending()) {
                     (globalThis as any).cpu?.clearIrq?.()
                 }
@@ -2883,21 +2906,15 @@ export const isIigsShr320 = (): boolean => {
 // Same 32 KB of traffic per frame as the snapshot it replaces, just in 200 pieces.
 const SHR_LINES = 200
 const SHR_LINE_BYTES = 160
-const SHR_BEAM_LINES = 192
 
-// The real VGC reads line y's SCB (and raises its bit-6 scanline interrupt) for
-// every SHR row 0-199, but our beam crossing only knows the 192-line legacy grid.
-// Rows 192-199 are still SHR rows with their own SCB bytes, so a scanline IRQ
-// keyed to one of them has to survive the 192/200 mapping as well: Modulae puts
-// its timer interrupt on line 199's SCB and waits for it at $FF6.
-export const iigsShrScanlineAtBeam = (beamLine: number): boolean => {
-  const y0 = Math.floor((beamLine * SHR_LINES) / SHR_BEAM_LINES)
-  const y1 = Math.min(SHR_LINES - 1,
-    Math.max(y0, Math.floor(((beamLine + 1) * SHR_LINES) / SHR_BEAM_LINES) - 1))
-  for (let y = y0; y <= y1; y++) {
-    if (iigsShrScb(y) & 0x40) return true
-  }
-  return false
+// The row index is the SHR row now, not the 192-line beam grid: the run loop hands
+// us rows 0-191 for the visible lines and rows 192-199 for the tail lines the VGC
+// scans while $C02E reads $E0-$E3 (motherboard.ts). So the scanline interrupt is
+// keyed straight to the row whose SCB the VGC is fetching - Modulae puts its timer
+// interrupt on row 199's SCB and waits for it at $FF6.
+export const iigsShrScanlineAtBeam = (row: number): boolean => {
+  if (row < 0 || row >= SHR_LINES) return false
+  return (iigsShrScb(row) & 0x40) !== 0
 }
 
 const shrBeamFrame = new Uint8Array(0x8000)
@@ -2937,6 +2954,21 @@ let shrCompleteHadShr = false
 // instead of leaving the last SHR frame on screen.
 let shrFrameHadAny = false
 
+// The 3200-colour "SBC" mode DreamGrafix paints in rewrites the palette slot a
+// line's SCB selects while the beam is inside the field (gssquared's
+// cycle-accurate scanner fetches the palette per line right after the SCB for
+// this reason). Sampling the palette table once per frame - what the renderer
+// used to do - shows each line through whichever 16 colours happened to be in
+// VRAM at that instant, which is the striping DreamGrafix's 3200 pictures had.
+// Keep the palette that belongs to each line's SCB slot as the beam crosses that
+// line instead.
+const SHR_LINE_PAL_BYTES = 32
+const shrBeamLinePal = new Uint8Array(SHR_LINES * SHR_LINE_PAL_BYTES)
+const shrCompleteLinePal = new Uint8Array(SHR_LINES * SHR_LINE_PAL_BYTES)
+// Complete palette stores folded since the last seal: a refresh that folds fewer
+// than SHR_LINES of them never finished the 200-line sweep (see beginShrFrame).
+let shrFramePalChunks = 0
+
 // Called from doReset(): the next SHR frame must start from a full window rather
 // than from whatever the previous machine or session left behind.
 export const resetShrBeamFrame = () => {
@@ -2944,6 +2976,14 @@ export const resetShrBeamFrame = () => {
   shrCompleteValid = false
   shrCapturedRows.fill(0)
   shrLatePainted.fill(0)
+  shrBeamLinePal.fill(0)
+  shrCompleteLinePal.fill(0)
+  shrRowSlotPal.fill(0)
+  shrRowSlotPalMask.fill(0)
+  shrRowSlotFresh.fill(0)
+  shrRowPalRowsBySlot = null
+  shrRowPalCursor = 0
+  shrFramePalChunks = 0
   shrFrameRowShr.fill(0)
   shrCompleteRowShr.fill(0)
   shrFrameHadShr = false
@@ -2976,13 +3016,50 @@ export const beginShrFrame = () => {
   if (shrFrameHadShr) {
     shrCompleteFrame.set(shrBeamFrame)
     shrCompleteRowShr.set(shrFrameRowShr)
+    shrCompleteLinePal.set(shrBeamLinePal)
+    // Rows the guest rewrote take their colours from the store capture, not from
+    // the beam-time latch. A 3200-colour program moves the shared table's sixteen
+    // slots from band to band as the beam advances, so a row whose slot was
+    // reloaded after the beam passed it latches the neighbouring band's colours -
+    // the stripes that never settle at slow clocks. The (row, slot) cache holds
+    // what the guest wrote for that row's slot, so the sealed frame shows the
+    // colours the picture is drawn with no matter who won the race this refresh.
+    // 640-mode rows keep the latch: there the low SCB nibble is a pixel index, not
+    // a palette slot, so the cache does not describe them.
+    //
+    // Only trust the cache when the whole sweep finished inside this refresh. A guest
+    // that cannot keep up (DreamGrafix at 2.8 MHz folds 192 of the 200 palette stores
+    // per refresh; the last eight complete after the seal) is still mid-sweep when the
+    // boundary arrives, and the cache then folds that sweep one whole band off - each
+    // line showing the colours of the line sixteen above it, which is exactly the
+    // stationary striping at the top of the 3200-colour picture. In that case the
+    // beam-time latch is the right source: a dump at 2.8 MHz showed it holding the
+    // correct per-line palette for all 200 lines against a correct 7.1 MHz frame.
+    if (shrFramePalChunks >= SHR_LINES) {
+      for (let y = 0; y < SHR_LINES; y++) {
+        if (!shrCompleteRowShr[y]) continue
+        const scbByte = shrCompleteFrame[0x7d00 + y]
+        if ((scbByte & 0x80) !== 0) continue
+        const slot = scbByte & 0x0f
+        if (shrRowSlotPalMask[y * 16 + slot] !== 0xffffffff) continue
+        const base = (y * 16 + slot) * SHR_LINE_PAL_BYTES
+        shrCompleteLinePal.set(
+          shrRowSlotPal.subarray(base, base + SHR_LINE_PAL_BYTES), y * SHR_LINE_PAL_BYTES)
+      }
+    }
+
     shrCompleteHadShr = true
     shrCompleteValid = true
     shrBeamFrame.set(shrCompleteFrame)
+    shrBeamLinePal.set(shrCompleteLinePal)
   } else if (shrFrameHadAny) {
     // A refresh that showed no SHR at all: the display is the IIe picture.
     shrCompleteHadShr = false
   }
+  shrRowPalRowsBySlot = null
+  shrRowPalCursor = 0
+  shrFramePalChunks = 0
+  shrRowSlotFresh.fill(0)
   shrFrameHadShr = false
   shrFrameHadAny = false
   shrCapturedRows.fill(0)
@@ -2993,27 +3070,54 @@ export const beginShrFrame = () => {
 // even offset, so under linearization it splits into two contiguous halves $4000
 // apart that interleave byte by byte - the same fold iigsAuxLinearToPhys() does
 // per address, without the call.
-const captureShrRun = (aux: Uint8Array, off: number, len: number, linear: boolean) => {
+const captureShrBytes = (aux: Uint8Array, off: number, len: number, linear: boolean,
+  dest: Uint8Array, destOff: number) => {
   if (!linear) {
-    shrBeamFrame.set(aux.subarray(0x2000 + off, 0x2000 + off + len), off)
+    dest.set(aux.subarray(0x2000 + off, 0x2000 + off + len), destOff)
     return
   }
   let a = 0x2000 + (off >> 1)
   let b = 0x6000 + (off >> 1)
   for (let i = 0; i < len; i += 2) {
-    shrBeamFrame[off + i] = aux[a++]
-    shrBeamFrame[off + i + 1] = aux[b++]
+    dest[destOff + i] = aux[a++]
+    dest[destOff + i + 1] = aux[b++]
   }
 }
 
-// beamLine is the run loop's 192-line visible grid - the one $C02E reports, and
-// therefore the one a raster-syncing guest is waiting on. SHR has 200 lines, so a
-// beam line covers 200/192 of them and the last 8 rows are crossed twice; copying
-// them again is free and keeps the phase tied to what the guest actually sees.
-export const captureShrBeamLine = (beamLine: number): void => {
-  if (shrDbg.trace && shrDbg.events.length < 8192) {
-    shrDbg.events.push({ pc: -2, offset: beamLine, clock: getIigsVideoClock() })
-  }
+const captureShrRun = (aux: Uint8Array, off: number, len: number, linear: boolean) => {
+  captureShrBytes(aux, off, len, linear, shrBeamFrame, off)
+}
+
+// The VGC latches a scanline in three passes (gssquared VideoScannerIIgs takes
+// the SCB at hc 6, the 16 palette words as four-byte pairs across hc 7..14, and
+// the pixels from hc 25 on). Sampling all three at one instant - the old single
+// snapshot at hc 14 - reads the palette words at the *end* of their fetch window
+// and the pixels a whole pass early. A 3200-colour program rewrites a band's
+// table while the beam is inside the field, so the end-of-window sample catches
+// a table that is still being written: the rows a band-table write lands in show
+// colours from two different bands, which is exactly the banding DreamGrafix's
+// 3200-colour splash showed at 14.3 MHz. Fetching on the VGC's own schedule
+// makes every row show what the real scanner latched for it.
+//
+// row is the SHR row being scanned, not the 192-line beam grid. A guest that
+// raster-syncs off $C02E writes row r while that counter reads r, so the memory
+// the beam sees on our content line r is row r's state - stretching 200 rows over
+// 192 lines (the old 200/192 mapping) put a row's SCB and palette on the next
+// row instead, which is the faint band-edge line DreamGrafix's 3200 pictures kept.
+// Rows 192-199 never see a content line: the VGC scans them after row 191 while
+// $C02E reads $E0-$E3, inside our VBL window, and the run loop stages them there.
+let shrLineRow = -1
+let shrLineSlot = -1
+
+const shrLineRowFor = (row: number): number => Math.max(0, Math.min(SHR_LINES - 1, row))
+
+// Pass 1, hc 6: the scanline control byte. The row map and the SHR/IIe switch
+// land with it, and the slot it selects decides which palette entries pass 2
+// latches.
+export const captureShrLineStart = (row: number): void => {
+  const y = shrLineRowFor(row)
+  shrLineRow = y
+  shrLineSlot = -1
   if (!isIigsShrActive()) {
     // The VGC is in IIe mode for this line: the picture on it comes from the
     // Mega II scanner, not the SHR window. Only the row map changes - the SHR
@@ -3021,10 +3125,7 @@ export const captureShrBeamLine = (beamLine: number): void => {
     // shrBeamValid stays set so the next SHR line resumes the capture instead of
     // re-snapshotting the whole window from live memory mid-frame.
     shrFrameHadAny = true
-    const ly0 = Math.floor((beamLine * SHR_LINES) / SHR_BEAM_LINES)
-    const ly1 = Math.min(SHR_LINES - 1,
-      Math.max(ly0, Math.floor(((beamLine + 1) * SHR_LINES) / SHR_BEAM_LINES) - 1))
-    for (let y = ly0; y <= ly1; y++) shrFrameRowShr[y] = 0
+    shrFrameRowShr[y] = 0
     return
   }
   shrFrameHadAny = true
@@ -3037,25 +3138,52 @@ export const captureShrBeamLine = (beamLine: number): void => {
   }
   const aux = megaIIAux
   const linear = isIigsAuxLinear()
-  const y0 = Math.floor((beamLine * SHR_LINES) / SHR_BEAM_LINES)
-  const y1 = Math.min(SHR_LINES - 1,
-    Math.max(y0, Math.floor(((beamLine + 1) * SHR_LINES) / SHR_BEAM_LINES) - 1))
-  for (let y = y0; y <= y1; y++) {
-    // The beam is taking this row from memory, so the pixels before and after
-    // it are no longer late paint; let a following late erase apply to them.
-    shrLatePainted.fill(0, y * SHR_LINE_BYTES, (y + 1) * SHR_LINE_BYTES)
-    captureShrRun(aux, y * SHR_LINE_BYTES, SHR_LINE_BYTES, linear)
-    const scbOff = 0x7d00 + y
-    shrBeamFrame[scbOff] = aux[linear ? iigsAuxLinearToPhys(0x9d00 + y) : 0x9d00 + y]
-    shrCapturedRows[y] = 1
-    shrFrameRowShr[y] = 1
-  }
-  // The palette table is re-read at the start of every line by the real VGC, but
-  // it belongs to the whole frame in our renderer, so refresh it once per frame
-  // where the beam is earliest - same place the snapshot used to sample it.
-  if (beamLine === 0) {
+  const scbByte = aux[linear ? iigsAuxLinearToPhys(0x9d00 + y) : 0x9d00 + y]
+  shrBeamFrame[0x7d00 + y] = scbByte
+  shrLineSlot = scbByte & 0x0f
+  shrFrameRowShr[y] = 1
+}
+
+// Pass 2, hc 7..14: entry pair k is latched at hc 7 + k. Reading the slot's 32
+// bytes in eight four-byte steps is what keeps a row's colours on whatever the
+// table held at the instant the real VGC took them; the table has to be sampled
+// per line because a 3200-colour program rewrites the slot a line's SCB selects
+// while the beam is inside the field.
+export const captureShrLinePalettePair = (row: number, pair: number): void => {
+  if (shrLineSlot < 0 || shrLineRow !== shrLineRowFor(row) || !isIigsShrActive()) return
+  const y = shrLineRow
+  const off = pair * 4
+  const palOff = 0x7e00 + shrLineSlot * SHR_LINE_PAL_BYTES + off
+  captureShrBytes(megaIIAux, palOff, 4, isIigsAuxLinear(), shrBeamLinePal, y * SHR_LINE_PAL_BYTES + off)
+}
+
+// Pass 3, hc 25: the pixels. The beam is taking this row from memory, so the
+// pixels before and after it are no longer late paint and a following late erase
+// applies to them; stores that land after this point fold into the displayed
+// frame through noteLateShrStore instead.
+export const captureShrLinePixels = (row: number): void => {
+  if (shrLineSlot < 0 || shrLineRow !== shrLineRowFor(row) || !isIigsShrActive()) return
+  const y = shrLineRow
+  const aux = megaIIAux
+  const linear = isIigsAuxLinear()
+  shrLatePainted.fill(0, y * SHR_LINE_BYTES, (y + 1) * SHR_LINE_BYTES)
+  captureShrRun(aux, y * SHR_LINE_BYTES, SHR_LINE_BYTES, linear)
+  shrCapturedRows[y] = 1
+  // The raw window's palette table is a per-frame copy for readers that want the
+  // whole 16-slot table (the per-line palettes above cover what a line's SCB
+  // selects): refresh it once per frame where the beam is earliest, the same
+  // place the old whole-window snapshot sampled it.
+  if (y === 0) {
     captureShrRun(aux, 0x7e00, 0x200, linear)
   }
+}
+
+// Whole line at once, in the same order the VGC takes it. Kept for callers that
+// do not model the beam themselves (tests and the one-shot helpers above).
+export const captureShrBeamLine = (row: number): void => {
+  captureShrLineStart(row)
+  for (let pair = 0; pair < 8; pair++) captureShrLinePalettePair(row, pair)
+  captureShrLinePixels(row)
 }
 
 // A nonzero store landing on a row that the beam has already captured for this
@@ -3094,10 +3222,94 @@ const hasTimepilotCloudPixel = (byte: number): boolean => {
   const high = byte >> 4
   return low === 1 || low === 9 || high === 1 || high === 9
 }
-const noteLateShrStore = (cpuOffset: number, data: number): void => {
+// Per-line palettes as the guest defines them, not as the beam happens to find
+// the table. A 3200-colour program keeps a different 16-colour set per line, and
+// the table has only sixteen slots, so it reloads a slot with the colours of the
+// band the beam is about to enter and then reloads it again for the next band
+// sixteen lines later (DreamGrafix writes each line's palette into the slot that
+// line's SCB selects). The beam-time latch shows whatever the table held at the
+// instant it read the slot, so when the guest's reload falls behind the beam -
+// the same program at a slower clock spends proportionally longer in its own
+// per-frame work - whole bands latch the previous band's colours (or the reset
+// table's default ramp), and the picture breaks into stripes that never settle.
+//
+// The colours the guest wrote are still in its store stream, and the pair
+// (line, slot) names them unambiguously: the line is the next one the write-order
+// cursor points at whose SCB selects that slot. Cache them per pair, keyed by the
+// slot, and keep the cache across refreshes - a 200-line picture needs 6400 bytes
+// while the table holds only 512, so a band's colours have to survive the eleven
+// other bands' reloads for the picture to be stable at all. The sealed frame then
+// takes each line's colours from the cache when the guest has written that line's
+// slot completely (see beginShrFrame), and from the latch when it has not, so a
+// program that only touches a few entries mid-frame is unaffected. Cleared on a
+// video reset / $C029 off; a line whose SCB selects a different slot simply keeps
+// using the latch until its new slot is written.
+const shrRowSlotPal = new Uint8Array(SHR_LINES * 16 * SHR_LINE_PAL_BYTES)
+const shrRowSlotPalMask = new Uint32Array(SHR_LINES * 16)
+// Bytes of this refresh's writes, so a line still takes a new palette every frame
+// (colour cycling) while a duplicate write inside one refresh is ignored.
+const shrRowSlotFresh = new Uint32Array(SHR_LINES * 16)
+let shrRowPalRowsBySlot: number[][] | null = null
+
+const buildShrPalRowsBySlot = (): number[][] => {
+  const rows: number[][] = []
+  for (let slot = 0; slot < 16; slot++) rows.push([])
+  const aux = megaIIAux
+  const linear = isIigsAuxLinear()
+  for (let y = 0; y < SHR_LINES; y++) {
+    const scbByte = aux[linear ? iigsAuxLinearToPhys(0x9d00 + y) : 0x9d00 + y]
+    rows[scbByte & 0x0f].push(y)
+  }
+  return rows
+}
+
+// Which line's palette the guest is writing right now: a per-line palette
+// program lays its stores down line by line, so the line is the one the cursor
+// points at, not the line the beam happens to be on. The cursor only advances
+// when a line's 32 bytes for a slot are complete and never moves backwards inside
+// a refresh, so a guest that writes a subset of lines still gets each line's own
+// palette (incomplete lines keep the beam-latched colours).
+let shrRowPalCursor = 0
+
+const noteShrPaletteWrite = (screenOff: number, data: number): void => {
   if (!isIigsShrActive()) return
+  const rel = screenOff - 0x7e00
+  const slot = rel >> 5
+  const bit = rel & 0x1f
+  // The line is the one the write-order cursor points at whose SCB selects this
+  // slot: a per-line palette program lays its stores down line by line, so the
+  // next line that needs this slot is the line being written, no matter where the
+  // beam is. A write more than a band past the cursor belongs to a later band and
+  // is left to that band's own pass.
+  const rows = shrRowPalRowsBySlot ?? (shrRowPalRowsBySlot = buildShrPalRowsBySlot())
+  const list = rows[slot]
+  if (list.length === 0) return
+  let target = -1
+  for (let i = 0; i < list.length; i++) {
+    if (list[i] >= shrRowPalCursor) { target = list[i]; break }
+  }
+  if (target < 0) target = list[0]
+  if (target - shrRowPalCursor >= 16) return
+  // The first complete write per (line, slot) wins inside one refresh, so a
+  // second pass over the same line does not blend the next refresh's palette into
+  // this one. The cache itself survives refreshes (only a video reset clears it),
+  // so a line keeps the colours the guest last wrote for the slot its SCB selects,
+  // while colour cycling that rewrites the slot every frame still updates it.
+  const key = target * 16 + slot
+  if (shrRowSlotFresh[key] === 0xffffffff) return
+  const base = key * SHR_LINE_PAL_BYTES
+  shrRowSlotPal[base + bit] = data
+  shrRowSlotPalMask[key] |= 1 << bit
+  shrRowSlotFresh[key] |= 1 << bit
+  if (shrRowSlotFresh[key] === 0xffffffff) {
+    shrRowPalCursor = target + 1
+    shrFramePalChunks++
+  }
+}
+const noteLateShrStore = (cpuOffset: number, data: number): void => {
   const screenOff = cpuOffset - 0x2000
   if (screenOff < 0 || screenOff >= 0x8000) return
+  if (!isIigsShrActive()) return
   // The SCB table and the palette table are latched along with the picture
   // (SCB per line, palette at the start of the frame), so a late write there is
   // not a late pixel draw and has no captured-row flag to consult. Leaving these
@@ -3107,6 +3319,7 @@ const noteLateShrStore = (cpuOffset: number, data: number): void => {
   // whole table; only pixel bytes take part in the TimePilot cloud exception.
   if (screenOff >= 0x7d00) {
     shrBeamFrame[screenOff] = data
+    if (screenOff >= 0x7e00) noteShrPaletteWrite(screenOff, data)
     return
   }
   const row = (screenOff / SHR_LINE_BYTES) | 0
@@ -3152,6 +3365,18 @@ export const isIigsShrFrameActive = (): boolean => shrFrameHadShr || shrComplete
 // draws the 0 rows from the IIe text page so a mixed field composites the way
 // the real VGC does - the XMAS Demo hides SHR under its scrolling marquee.
 export const getShrRowMode = (): Uint8Array => shrCompleteRowShr.slice()
+
+// Per-line palettes of the sealed refresh, 32 bytes per SHR line: the 16 0x0RGB
+// words that the line's SCB palette slot held while the beam scanned it. Programs
+// in the 3200-colour "SBC" mode (DreamGrafix) rewrite that slot per line, so the
+// UI has to colour each line from its own copy instead of one table per frame.
+//
+// Empty when the sealed refresh was not an SHR one: a classic machine driving a
+// VidHD card shows SHR artwork but no VGC scanline was ever latched there, so the
+// array is all zeros and colouring the picture from it turned the //e screen black.
+// Only rows the VGC actually scanned have a per-line colour (see getShrRowMode).
+export const getShrLinePalettes = (): Uint8Array =>
+  shrCompleteHadShr ? shrCompleteLinePal.slice() : new Uint8Array()
 
 // What the screen shows. Falls back to the raw window while SHR is off, so the
 // legacy Mega II display and classic machines are untouched - and so a frame

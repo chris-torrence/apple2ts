@@ -3,6 +3,7 @@ import { handleGetAltCharSet, handleGetTextPage,
   handleGetMachineName,
   handleGetShr,
   handleGetShrRowMode,
+  handleGetShrLinePalettes,
   handleGetVidhdActive,
   handleGetBorder,
   handleGetSoftSwitches } from "./main2worker"
@@ -1063,6 +1064,9 @@ const drawIieTextRows = (hiddenContext: CanvasRenderingContext2D, colorMode: COL
   // legacy-only path and not worth half-implementing in a 640x400 band.
   if (switches.DHIRES && !switches.COLUMN80 && switches.STORE80) return
 
+  // A IIe run shows through wherever the VGC was in IIe mode for that scanline: the
+  // XMAS Demo drops $C029 for the tail of the field so its classic text marquee
+  // runs under the SHR logo.
   const nchars = (textPage.length === 320 || textPage.length === 1920) ? 80 : 40
   const traits = getMachineTraits(handleGetMachineName())
   const isAltCharSet = traits.hasAltCharSet && handleGetAltCharSet()
@@ -1111,6 +1115,21 @@ const drawIieTextRows = (hiddenContext: CanvasRenderingContext2D, colorMode: COL
   }
 }
 
+// Which rows may be coloured from their own captured palette (see the per-line
+// palette pass in processSuperHiRes). Two things have to hold, and reading either
+// one on its own reintroduces a bug that was reported from the browser:
+//  - the worker has to have latched per-line palettes for the sealed refresh. A
+//    classic machine driving a VidHD card shows Super Hi-Res artwork but never
+//    latches an SHR scanline, so it hands over an all-zero array; colouring the
+//    picture from it turned the whole //e screen black.
+//  - the row has to come from the VGC's SHR scanner. In a mixed field the other
+//    rows come from the Mega II scanner and the text page is painted over them.
+export const shrRowHasLinePalette = (rowMode: Uint8Array, linePal: Uint8Array, y: number): boolean => {
+  if (linePal.length < SHR_SOURCE_HEIGHT * 32) return false
+  if (rowMode.length < SHR_SOURCE_HEIGHT) return linePal.length > 0
+  return rowMode[y] === 1
+}
+
 const processSuperHiRes = (hiddenContext: CanvasRenderingContext2D, colorMode: COLOR_MODE,
   backgroundCss?: string | null, foreground?: string | null): boolean => {
   const shrData = handleGetShr()
@@ -1135,63 +1154,74 @@ const processSuperHiRes = (hiddenContext: CanvasRenderingContext2D, colorMode: C
   const isGreen = colorMode === COLOR_MODE.GREEN
   const isAmber = colorMode === COLOR_MODE.AMBER
 
+  // Retro-skin background: the legacy path swaps pure-black pixels for the
+  // skin background via a whole-canvas getImageData/putImageData round trip,
+  // which is expensive for the 640x400 SHR screen. Doing it in the palette
+  // here is free — a palette entry that decodes to exactly (0,0,0) (including
+  // the Green/Amber/monochrome conversion below and SVGA black) maps to the
+  // same pixels replaceBlackPixels would have caught. This has to happen where
+  // each entry is written, not once at the end: 3200-colour programs get their
+  // palette re-read per line (below), after the frame table was built.
+  const bgParts = backgroundCss ? (backgroundCss.match(/\d+/g)?.map(Number) ?? []) : []
+  const bgR = bgParts[0]
+  const bgG = bgParts[1]
+  const bgB = bgParts[2]
+  const hasBg = bgR !== undefined && bgG !== undefined && bgB !== undefined
+
+  const setPaletteEntry = (idx: number, colorWord: number) => {
+    let r = ((colorWord >> 8) & 0x0F) * 17
+    let g = ((colorWord >> 4) & 0x0F) * 17
+    let b = (colorWord & 0x0F) * 17
+
+    if (!isColor) {
+      // Monochrome / Green / Amber / B&W conversion
+      const lum = Math.round(0.299 * r + 0.587 * g + 0.114 * b)
+      if (isGreen) {
+        r = 0
+        g = lum
+        b = 0
+      } else if (isAmber) {
+        r = lum
+        g = Math.round(lum * 0.7)
+        b = 0
+      } else {
+        r = lum
+        g = lum
+        b = lum
+      }
+    }
+
+    if (hasBg && r === 0 && g === 0 && b === 0) {
+      palR[idx] = bgR as number
+      palG[idx] = bgG as number
+      palB[idx] = bgB as number
+      return
+    }
+
+    palR[idx] = r
+    palG[idx] = g
+    palB[idx] = b
+  }
+
   for (let p = 0; p < 16; p++) {
     const pOffset = 0x7E00 + p * 32
     for (let c = 0; c < 16; c++) {
       const idx = (p << 4) | c
       const colorLo = shrData[pOffset + c * 2]
       const colorHi = shrData[pOffset + c * 2 + 1]
-      const colorWord = colorLo | (colorHi << 8)
-
-      let r = ((colorWord >> 8) & 0x0F) * 17
-      let g = ((colorWord >> 4) & 0x0F) * 17
-      let b = (colorWord & 0x0F) * 17
-
-      if (!isColor) {
-        // Monochrome / Green / Amber / B&W conversion
-        const lum = Math.round(0.299 * r + 0.587 * g + 0.114 * b)
-        if (isGreen) {
-          r = 0
-          g = lum
-          b = 0
-        } else if (isAmber) {
-          r = lum
-          g = Math.round(lum * 0.7)
-          b = 0
-        } else {
-          r = lum
-          g = lum
-          b = lum
-        }
-      }
-
-      palR[idx] = r
-      palG[idx] = g
-      palB[idx] = b
+      setPaletteEntry(idx, colorLo | (colorHi << 8))
     }
   }
 
-  // Retro-skin background: the legacy path swaps pure-black pixels for the
-  // skin background via a whole-canvas getImageData/putImageData round trip,
-  // which is expensive for the 640x400 SHR screen. Doing it in the palette
-  // here is free — a palette entry that decodes to exactly (0,0,0) (including
-  // the Green/Amber/monochrome conversion above and SVGA black) maps to the
-  // same pixels replaceBlackPixels would have caught.
-  if (backgroundCss) {
-    const parts = backgroundCss.match(/\d+/g)?.map(Number) ?? []
-    const br = parts[0]
-    const bg = parts[1]
-    const bb = parts[2]
-    if (br !== undefined && bg !== undefined && bb !== undefined) {
-      for (let idx = 0; idx < 256; idx++) {
-        if (palR[idx] === 0 && palG[idx] === 0 && palB[idx] === 0) {
-          palR[idx] = br
-          palG[idx] = bg
-          palB[idx] = bb
-        }
-      }
-    }
-  }
+  // Per-line palettes of the sealed refresh. In the 3200-colour "SBC" mode that
+  // DreamGrafix paints its 320x200 pictures in, the guest rewrites the palette
+  // slot a line's SCB selects between scanlines, so the 16 colours each line is
+  // drawn with only exist in VRAM for that line (gssquared's cycle-accurate
+  // scanner fetches the palette per line for exactly this). Colouring the whole
+  // field from the one table that happened to be in VRAM at frame start is what
+  // showed those pictures as stripes of correct picture and wrong-coloured noise.
+  const linePal = handleGetShrLinePalettes()
+  const rowMode = handleGetShrRowMode()
 
     // Destination-driven sampling into SHR_WIDTH x SHR_HEIGHT. The Y step is
     // the vertical doubling; the X step widens 320 mode to 640.
@@ -1200,6 +1230,16 @@ const processSuperHiRes = (hiddenContext: CanvasRenderingContext2D, colorMode: C
       const lineOffset = srcY * 160
       const scb = shrData[0x7D00 + srcY]
       const palIdx = (scb & 0x0F) << 4
+      // Refresh this line's 16 colours from its own captured palette: in the
+      // 3200-colour "SBC" mode the slot the SCB selects is rewritten between
+      // scanlines, so the frame-start table only describes the first line.
+      if (shrRowHasLinePalette(rowMode, linePal, srcY)) {
+        const palBase = srcY * 32
+        for (let c = 0; c < 16; c++) {
+          setPaletteEntry(palIdx | c,
+            linePal[palBase + c * 2] | (linePal[palBase + c * 2 + 1] << 8))
+        }
+      }
       const is640 = (scb & 0x80) !== 0
       const rowOffset = ty * outWidth * 4
 

@@ -392,6 +392,11 @@ type MachineState = {
   s6502: STATE6502,
   showDebugTab: boolean,
   shr?: Uint8Array,
+  // Per-line palettes of the sealed SHR refresh, 32 bytes per line: the palette
+  // slot that line's SCB selects, as it stood while the beam crossed the line.
+  // 3200-colour ("SBC") programs rewrite the slot per line, so a single
+  // per-frame table cannot colour their pictures correctly.
+  shrPalettes?: Uint8Array,
   // Per-row picture source of the sealed SHR refresh: 1 = VGC SHR scanner,
   // 0 = Mega II IIe scanner (a IIgs raster program can mix the two per line).
   shrRowMode?: Uint8Array,

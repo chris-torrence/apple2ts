@@ -1290,9 +1290,13 @@ test("a IIgs refresh whose tail is IIe scanlines is still sealed for display", (
     // 200 rows, of which the last two were drawn by the IIe scanner.
     const rowMode = getShrRowMode()
     expect(rowMode.length).toBe(200)
-    expect(rowMode.subarray(0, 198).every((v) => v === 1)).toBe(true)
-    expect(rowMode[198]).toBe(0)
-    expect(rowMode[199]).toBe(0)
+    // 200 rows: the visible lines were drawn by the SHR scanner except the last,
+    // which the Mega II drew. Rows 192-199 are scanned inside VBL, so nothing
+    // captured them this refresh and they stay marked as not-SHR.
+    expect(rowMode.length).toBe(200)
+    expect(rowMode.subarray(0, 191).every((v) => v === 1)).toBe(true)
+    expect(rowMode[191]).toBe(0)
+    expect(rowMode.subarray(192).every((v) => v === 0)).toBe(true)
   } finally {
     SWITCHES.NEWVIDEO.isSet = false
     resetShrBeamFrame()
