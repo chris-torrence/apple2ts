@@ -229,6 +229,11 @@ the "test" script, and select 'Debug Script'.
 
 ## Testing
 
+Run `npm run test` for the same test selection as CI. It excludes quarantined
+suites, including IIgs suites and a 4cade export suite with known failures or
+fixture requirements. Run `npm run test:all` to include them; some require local
+disk images or currently fail. For a targeted suite, use `npx jest <test-path>`.
+
 ### VERA audio testing
 
 Run `npx jest src/worker/devices/vera/vera.test.ts --runInBand` and
