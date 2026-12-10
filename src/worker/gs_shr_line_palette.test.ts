@@ -1,4 +1,4 @@
-import { beginShrFrame, captureShrBeamLine, getShrLinePalettes, iigsRegisters, megaIIAux, memSet24, resetShrBeamFrame } from "./memory"
+import { beginShrFrame, captureShrBeamLine, getShrDbg, getShrLinePalettes, iigsRegisters, megaIIAux, memSet24, resetShrBeamFrame } from "./memory"
 import { doSetMachineName, doSetSpeedMode, resetCpuSpeedForTesting, setIigsBeamPosForTesting } from "./motherboard"
 import { SWITCHES } from "./softswitches"
 
@@ -234,3 +234,100 @@ test("at 2.8 MHz the seal keeps the band-latched colours", () => {
   expect(sealedAt(pal, 15)).toBe(0x20 + 0)
   expect(sealedAt(pal, 16)).toBe(0x20 + 15)
 })
+
+// The editor screen is not the same shape as the fixtures above: its staircase
+// does not start on row 0. Fourteen chrome rows select slot 15 before the first
+// picture band starts on row 14 (measured live: SCB 0x4f, 0x0f x13, then
+// 0x0e, 0x0d, ... walking slot (28 - row) & 15 down to row 163, then 0x0e x9 and
+// 0x0f to the bottom). The first sixteen-line window that covers all sixteen
+// slots therefore starts on row 13, the row that *closes* the first picture band,
+// and not on row 14, the row that opens it. That one row is the whole defect:
+// DreamGrafix's block for band k+1 lands on the row that closes band k, so the
+// closing row carries band k+1's slot-15 table - the table the beam latch shows
+// at 2.8 MHz, and the table a fold has to reproduce. Taking the window one row
+// later instead attributes every block one band early and paints one bright line
+// per band boundary above 2.8 MHz (the user's 「一條線」 at 7.1 MHz).
+const editorScb = () => {
+  for (let row = 0; row < 200; row++) {
+    let slot: number
+    if (row <= 13) slot = 15
+    else if (row <= 163) slot = (28 - row) & 15
+    else if (row <= 172) slot = 14
+    else slot = 15
+    setScb(row, slot)
+  }
+}
+
+// One field of DreamGrafix's sweep at a given clock: ten blocks of sixteen slot
+// stores each, block b loading band b's tables with 0x10*(b+1)+slot. The first
+// store of a field is on row 12 and a block b starts on row 12 + 16b at 2.8 MHz
+// (eight rows per block) and above (two blocks per two-row window at 14.3 MHz,
+// four at warp); stores land after the line they happen on was scanned, as on
+// hardware. Returns the sealed palettes and where the seal took them from.
+const editorSweep = (speedMode: number, blocksPerWindow: number, slotsPerRow: number) => {
+  doSetMachineName("APPLE2GS")
+  doSetSpeedMode(speedMode)
+  resetShr()
+  editorScb()
+  try {
+    const stores = new Map<number, [number, number][]>()
+    let block = 0
+    for (let w = 0; block < 10; w++) {
+      for (let k = 0; k < blocksPerWindow && block < 10; k++, block++) {
+        const start = 12 + 16 * w + (k >= Math.ceil(blocksPerWindow / 2) ? 1 : 0)
+        for (let i = 0; i < 16; i++) {
+          const slot = 15 - i
+          const list = stores.get(start + Math.floor(i / slotsPerRow)) ?? []
+          list.push([slot, 0x10 * (block + 1) + slot])
+          stores.set(start + Math.floor(i / slotsPerRow), list)
+        }
+      }
+    }
+    for (let row = 0; row < 200; row++) {
+      beamToRow(row)
+      captureShrBeamLine(row)
+      for (const [slot, value] of stores.get(row) ?? []) setSlot(slot, value)
+    }
+    beginShrFrame()
+    return { pal: getShrLinePalettes().slice(), source: getShrDbg().palSource }
+  } finally {
+    resetCpuSpeedForTesting()
+    doSetSpeedMode(0)
+    doSetMachineName("APPLE2EE")
+  }
+}
+
+
+const rowPaletteOf = (pal: Uint8Array, row: number) => Buffer.from(pal.subarray(row * 32, (row + 1) * 32))
+
+test("the editor's band-closing row keeps the next band's slot-15 table", () => {
+  // At 2.8 MHz the beam latch is the reference. Row 13 is band 0's slot-15 row,
+  // closed by block 0 (row 12); row 29 closes band 0 and carries block 1's slot
+  // 15, row 45 closes band 1 and carries block 2's slot 15, and the truncated
+  // last band's rows 157..163 carry block 9's tables.
+  const reference = editorSweep(1, 1, 2)
+  expect(reference.source).toBe("latch")
+  expect(sealedAt(reference.pal, 13)).toBe(0x10 + 15)
+  expect(sealedAt(reference.pal, 14)).toBe(0x10 + 14)
+  expect(sealedAt(reference.pal, 29)).toBe(0x20 + 15)
+  expect(sealedAt(reference.pal, 45)).toBe(0x30 + 15)
+  expect(sealedAt(reference.pal, 157)).toBe(0xa0 + 15)
+  expect(sealedAt(reference.pal, 158)).toBe(0xa0 + 14)
+  expect(sealedAt(reference.pal, 163)).toBe(0xa0 + 9)
+
+  // Above 2.8 MHz the beam latch picks up whatever block last reached the shared
+  // table (block 2 by row 29, block 3 by row 45, ...), so every band-closing row
+  // latches the wrong band's slot 15. The store capture must fold exactly the
+  // 2.8 MHz values back, for 14.3 MHz and for warp.
+  for (const [speedMode, blocksPerWindow] of [[3, 2], [4, 4]]) {
+    const folded = editorSweep(speedMode, blocksPerWindow, 16)
+    expect(folded.source).toBe("cache")
+    // Row 29 must come back as band 1's slot 15 (0x2f); a band-one-late geometry
+    // folded 0x3f here, one bright line per boundary.
+    expect(sealedAt(folded.pal, 29)).toBe(0x20 + 15)
+    for (let row = 13; row <= 163; row++) {
+      expect(rowPaletteOf(folded.pal, row)).toEqual(rowPaletteOf(reference.pal, row))
+    }
+  }
+})
+

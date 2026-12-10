@@ -3359,35 +3359,24 @@ const buildShrBands = (): void => {
     if (seen === 0xffff) start = y
   }
   if (start < 0) return
-  // Any rotation of a 16-row staircase window is itself a permutation, so the
-  // first candidate can be one row off the picture's own band boundary: a
-  // DreamGrafix editor screen has thirteen top chrome rows whose SCB selects slot
-  // 15, which makes rows 13-28 look like a band even though the picture's bands
-  // start at row 14. Shift to the first row of the candidate window whose slot
-  // differs from the row above - the point where the chrome's repeated slot ends
-  // and the picture's staircase begins - and keep the candidate if the shifted
-  // window still covers all sixteen slots.
-  {
-    let shifted = -1
-    for (let i = start; i < start + 16 && i < SHR_LINES; i++) {
-      if (i === 0 || slots[i] !== slots[i - 1]) { shifted = i; break }
-    }
-    if (shifted > start && shifted + 16 <= SHR_LINES) {
-      let seen = 0
-      for (let i = 0; i < 16; i++) {
-        const s = slots[shifted + i]
-        if (s < 0) { seen = 0; break }
-        seen |= 1 << s
-      }
-      if (seen === 0xffff) start = shifted
-    }
-  }
-  // A band is a run of sixteen rows whose slots walk one step per line in the
+  // The first window that covers all sixteen slots is the band boundary, not the
+  // first row of the staircase. On a DreamGrafix editor screen rows 1-13 all
+  // select slot 15 (top chrome) and the picture's staircase starts at row 14, so
+  // the first qualifying window is 13-28: row 13 is that band's slot-15 row and
+  // rows 14-28 take slots 14..0. That is the alignment the guest itself uses (the
+  // block that fills rows 13-28 starts the row before row 13), and it is what the
+  // 2.8 MHz beam latch shows: every slot-15 row carries the table of the block
+  // that starts one row earlier, i.e. the next band's slot-15 table. Taking the
+  // window one row later instead makes each band's last row use its own band's
+  // slot-15 table, which is the one-colour line at every sixteen-line boundary
+  // seen above 2.8 MHz.
+  //
+  // A band is then a run of sixteen rows whose slots walk one step per line in the
   // same direction (DreamGrafix steps slot-1 per row, wrapping 0 -> 15), so the
   // band's last step also names the truncated last band: the editor's bottom
-  // chrome rows break the walk after the picture's last six rows, and those six
-  // still name every slot they use, which is enough to keep the picture's bottom
-  // line out of the neighbouring band's colours.
+  // chrome rows break the walk after the picture's last seven rows, and those
+  // rows still name every slot they use, which is enough to keep the picture's
+  // bottom lines out of the neighbouring band's colours.
   if (start + 1 >= SHR_LINES) return
   const step = (slots[start + 1] - slots[start]) & 15
   if (step === 0) return
