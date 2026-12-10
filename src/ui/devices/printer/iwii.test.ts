@@ -144,6 +144,83 @@ describe("ImageWriter II graphics parsing", () => {
   })
 })
 
+// DreamGrafix's 3200-colour driver announces graphics runs that are longer than
+// the data it sends. A run that stops early has to be filled out to its declared
+// width, and the command that follows has to be recognized even though it shows
+// up while the decoder is still expecting data. Without this the remainder of
+// the page decodes as garbage: the driver's own form feeds turn into dozens of
+// blank pages.
+describe("ImageWriter II truncated graphics runs", () => {
+  test("a run that ends early is filled out to the declared width", () => {
+    const { dots } = setup()
+    write(bytes("\x1bF  10"))                 // head at column 10
+    write(bytes("\x1bG   5"))                 // five columns announced
+    write(new Uint8Array([0xff, 0x01]))       // only two arrive
+    write(bytes("\x1bV   3"))                 // then the next command in full
+    write(new Uint8Array([0xff]))             // its fill byte
+
+    // Two data columns, three filled in, then the three the ESC V asks for.
+    const columns = dots.map(column)
+    expect(new Set(columns)).toEqual(new Set([10, 11, 12, 13, 14, 15, 16, 17]))
+    // The fill repeats the tail of the run instead of leaving a hole.
+    expect(dots.filter((d) => column(d) === 12)).toHaveLength(8)
+    expect(dots.filter((d) => column(d) === 13)).toHaveLength(1)
+    expect(dots.filter((d) => column(d) === 14)).toHaveLength(8)
+    // The ESC V itself runs after the filled columns.
+    expect(dots.filter((d) => column(d) === 15)).toHaveLength(8)
+    expect(dots.filter((d) => column(d) === 17)).toHaveLength(8)
+  })
+
+  test("the rest of the band still lands in its own columns", () => {
+    const { dots } = setup()
+    write(bytes("\x1bF   0"))
+    write(bytes("\x1bG 300"))                 // announced width of the band
+    write(new Uint8Array([0xff]))
+    write(bytes("\x1bV 297"))                 // the command that follows it
+    write(new Uint8Array([0xff]))
+
+    const columns = dots.map(column)
+    // One data column, then 299 filled in, and the ESC V's 297 columns after
+    // them: the head position the driver's own commands assume is restored.
+    expect(Math.min(...columns)).toBe(0)
+    expect(Math.max(...columns)).toBe(596)
+    expect(new Set(columns).size).toBe(597)
+  })
+
+  test("an ESC that is graphics data does not end the run", () => {
+    const { dots } = setup()
+    write(bytes("\x1bF   0"))
+    write(bytes("\x1bG   3"))
+    // 0x1b followed by a byte that cannot start a command is plain data.
+    write(new Uint8Array([0x10, 0x1b, 0x03]))
+
+    const columns = dots.map(column)
+    expect([...new Set(columns)].sort((a, b) => a - b)).toEqual([0, 1, 2])
+    // 0x1b has bits 0, 1, 3 and 4 set.
+    expect(dots.filter((d) => column(d) === 1)).toHaveLength(4)
+    expect(dots.filter((d) => column(d) === 2)).toHaveLength(2)
+  })
+
+  test("a run that ends early before a line feed keeps the band spacing", () => {
+    const { dots } = setup()
+    write(bytes("\x1bG   4"))
+    write(new Uint8Array([0xff, 0xff]))       // two of the four columns
+    write(bytes("\x1bT16"))                   // band spacing, as DG sends it
+    write(bytes("\n"))
+    write(bytes("\x1bG   1"))                 // the next band, head not reset
+    write(new Uint8Array([0xff]))
+
+    const columns = dots.map(column)
+    // The two missing columns are filled in, so the band ends at column 4.
+    expect([...new Set(columns)].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4])
+    // The next band continues from there and must be one band lower on the page.
+    const firstRow = Math.min(...dots.map((d) => d.y))
+    const nextBand = dots.filter((d) => column(d) === 4)
+    expect(nextBand.length).toBeGreaterThan(0)
+    expect(Math.max(...nextBand.map((d) => d.y))).toBeGreaterThan(firstRow)
+  })
+})
+
 // The GS/OS EPSON printer driver sends 8-pin bit images: ESC * m n1 n2, one
 // data byte per dot column, bit 7 on top.  Long runs of the band header lose
 // their "ESC *" on the way to the printer - only "m n1 n2" arrives - so the

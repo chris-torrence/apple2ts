@@ -67,6 +67,17 @@ let _softSelect = false
 let _perfSkip = false
 let _ignoreBit8 = 0x7f
 let _gfxchars = 0
+// DreamGrafix's 3200-colour printer driver announces graphics runs (ESC G /
+// ESC S) that are a few columns longer than the data it actually sends. A real
+// ImageWriter would swallow the following command bytes as data, but DG keeps
+// sending commands, so the whole rest of the page is decoded as garbage (the
+// driver ends up emitting dozens of spurious form feeds). To print such a page
+// sanely the decoder holds back an ESC that shows up in the middle of a run and
+// only treats it as a command when the bytes after it are a complete, valid
+// ImageWriter command; the missing columns are then filled in from the tail of
+// the run. _gfxHeld holds the candidate bytes, _gfxTail the last data bytes.
+let _gfxHeld: number[] = []
+let _gfxTail: number[] = []
 const _tbm = 0 //10;
 const _lrm = 0 //40;  // 1/4" margins
 let _lmargin = _lrm
@@ -1678,6 +1689,8 @@ function reset()
   _py = _tmargin
   command = []
   customdata = []
+  _gfxHeld = []
+  _gfxTail = []
   resetProbe()
 
   _slashZero = false
@@ -2219,6 +2232,135 @@ function resetProbe()
   _probeBytes = []
 }
 
+// Total number of bytes (including the ESC and the command letter) that each
+// ImageWriter command the driver can send in the middle of a graphics run takes
+// in this decoder.  A graphics byte that happens to be 0x1b followed by bytes
+// that spell out one of these commands is data, not a truncated run, so the
+// escape has to be followed by a complete parameter field before it is honored.
+const GFX_CMD_LEN: { [ch: string]: number } = {
+  G: 6, S: 6, g: 5, V: 7, F: 6, H: 6, L: 5, T: 4, K: 3, a: 3, c: 3, R: 6, Z: 4, D: 4,
+}
+const isGfxDigitOrSpace = (c: number) => c === 0x20 || (c >= 0x30 && c <= 0x39)
+const isGfxDigit = (c: number) => c >= 0x30 && c <= 0x39
+
+// Classify the bytes held after a possible ESC inside a graphics run:
+// "hold"    - still a valid command prefix, wait for more bytes
+// "command" - the held bytes are a complete command, so the run was truncated
+// "data"    - they are graphics data after all
+const gfxEscapeVerdict = (held: number[]): "hold" | "command" | "data" => {
+  if (held.length < 2)
+    return "hold"
+  const ch = String.fromCharCode(held[1])
+  const len = GFX_CMD_LEN[ch]
+  if (len === undefined)
+    return "data"
+  let validator: (c: number) => boolean
+  switch (ch) {
+    case "K": case "a": case "c": case "Z": case "D":
+      validator = () => true
+      break
+    case "g": case "R":
+      validator = isGfxDigit
+      break
+    default:
+      validator = isGfxDigitOrSpace
+      break
+  }
+  // The last byte of ESC V is the fill byte, not a parameter character.
+  const paramEnd = ch === "V" ? len - 1 : len
+  for (let i = 2; i < paramEnd && i < held.length; i++)
+    if (!validator(held[i]))
+      return "data"
+  return held.length < len ? "hold" : "command"
+}
+
+// Draw one column of a graphics run.
+const plotGfxByte = (raw: number): boolean => {
+  gfx(raw)
+  _gfxTail.push(raw & 0xff)
+  if (_gfxTail.length > 4)
+    _gfxTail.shift()
+  _gfxchars--
+  if (_gfxchars === 0)
+    endGfxRun()
+  return true
+}
+
+const endGfxRun = () => {
+  state.cur = state.OUTER
+  _ignoreBit8 = 0x7f
+  setxscale(SCALE.FONTS)
+  // Graphics data does not move the head back to the left margin: the print head
+  // stays where it is and the next byte continues from there (GS/OS sends bands
+  // that start with no ESC F at all and depend on this).  A carriage return here
+  // corrupts those bands.
+  if (_autoLFonFull)
+    linefeed()
+}
+
+// The announced run was short: fill in the missing columns by repeating the tail
+// of the data that was sent, so the band still occupies the width the driver
+// declared for it, then close the run.
+const padGfxRun = (): boolean => {
+  if (_gfxTail.length === 0)
+    _gfxTail.push(0)
+  const missing = _gfxchars
+  for (let i = 0; i < missing; i++)
+    gfx(_gfxTail[i % _gfxTail.length])
+  _gfxchars = 0
+  endGfxRun()
+  return true
+}
+
+// Feed one byte to the open graphics run.
+const gfxData = (raw: number): boolean => {
+  if (_gfxHeld.length > 0)
+  {
+    _gfxHeld.push(raw)
+    const verdict = gfxEscapeVerdict(_gfxHeld)
+    if (verdict === "hold")
+      return false
+    const held = _gfxHeld
+    _gfxHeld = []
+    if (verdict === "command")
+    {
+      padGfxRun()
+      let isOutput = true
+      for (const b of held)
+        isOutput = parseCharRaw(b) || isOutput
+      return isOutput
+    }
+    return flushGfxData(held)
+  }
+
+  // Inside a graphics run the high bit is data, so only a full ESC starts a
+  // command; hold it until the following bytes prove what it is.
+  if (raw === 0x1b && _ignoreBit8 === 0xff)
+  {
+    _gfxHeld = [raw]
+    return false
+  }
+
+  return plotGfxByte(raw)
+}
+
+const flushGfxData = (bytes: number[]): boolean => {
+  let isOutput = false
+  for (let i = 0; i < bytes.length; i++)
+  {
+    if (state.cur !== state.GFX)
+    {
+      // The run ended in the middle of the held bytes; the rest belongs to
+      // whatever follows.
+      for (; i < bytes.length; i++)
+        isOutput = parseCharRaw(bytes[i]) || isOutput
+      break
+    }
+    isOutput = plotGfxByte(bytes[i]) || isOutput
+  }
+  return isOutput
+}
+
 function parseChar(raw:number)
 {
   if (_probeIndex >= 0)
@@ -2340,6 +2482,7 @@ function parseCharRaw(raw:number)
         _ignoreBit8 = 0xff
         const cmd = command[0] + command[1] + command[2] + command[3]
         _gfxchars = parseInt(cmd)
+        _gfxTail = []
         dbg("cmd: " + cmd + " gfxchars: " + _gfxchars)
         prerender()
       }
@@ -2355,30 +2498,14 @@ function parseCharRaw(raw:number)
         _ignoreBit8 = 0xff
         const cmd = command[0] + command[1] + command[2]
         _gfxchars = parseInt(cmd)*8
+        _gfxTail = []
         dbg("gfx8chars: " + _gfxchars)
         prerender()
       }
       break
 
     case state.GFX:
-      gfx(ch.charCodeAt(0))
-      isOutput = true
-      _gfxchars--
-      if(_gfxchars === 0)
-      {
-        state.cur = state.OUTER
-        _ignoreBit8 = 0x7f
-        dbg("gfxend")
-        setxscale(SCALE.FONTS)
-        // Graphics data does not move the head back to the left margin: the
-        // print head stays where it is and the next byte continues from there
-        // (GS/OS sends bands that start with no ESC F at all and depend on
-        // this).  A carriage return here corrupts those bands.
-        if (_autoLFonFull) {
-          linefeed()
-        }
-      }
-      break
+      return gfxData(raw & _ignoreBit8)
 
     case state.GFXRN:
       // expect 4 chars
@@ -2389,6 +2516,7 @@ function parseCharRaw(raw:number)
         _ignoreBit8 = 0xff
         const cmd = command[0] + command[1] + command[2] + command[3]
         _gfxchars = parseInt(cmd)
+        _gfxTail = []
         dbg("repeatGfx: " + _gfxchars)
         prerender()
       }
@@ -2400,6 +2528,7 @@ function parseCharRaw(raw:number)
       {
         gfx(ch.charCodeAt(0))
       }
+      _gfxTail = [ch.charCodeAt(0) & 0xff]
       isOutput = true
       state.cur = state.OUTER
       _ignoreBit8 = 0x7f
