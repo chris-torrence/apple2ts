@@ -32,9 +32,9 @@ describe("Apple IIgs Speed Modes", () => {
     doSetSpeedMode(3)
     expect(getCpuCyclesPerRefresh()).toBe(238640)
 
-    // Warp (speedMode = 4) -> 24x unthrottled
+    // Warp (speedMode = 4) -> 40x unthrottled
     doSetSpeedMode(4)
-    expect(getCpuCyclesPerRefresh()).toBe(408720)
+    expect(getCpuCyclesPerRefresh()).toBe(681200)
   })
 
   test("Standard Apple IIe speed settings remain intact", () => {
@@ -56,9 +56,9 @@ describe("Apple IIgs Speed Modes", () => {
     doSetSpeedMode(3)
     expect(getCpuCyclesPerRefresh()).toBe(68120)
 
-    // Warp -> 408720
+    // Warp -> 681200 (40x)
     doSetSpeedMode(4)
-    expect(getCpuCyclesPerRefresh()).toBe(408720)
+    expect(getCpuCyclesPerRefresh()).toBe(681200)
   })
 
   test("Switching machine recalculates speed automatically", () => {

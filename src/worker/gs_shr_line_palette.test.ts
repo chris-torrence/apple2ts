@@ -1,5 +1,5 @@
 import { beginShrFrame, captureShrBeamLine, getShrLinePalettes, iigsRegisters, megaIIAux, memSet24, resetShrBeamFrame } from "./memory"
-import { setIigsBeamPosForTesting } from "./motherboard"
+import { doSetMachineName, doSetSpeedMode, resetCpuSpeedForTesting, setIigsBeamPosForTesting } from "./motherboard"
 import { SWITCHES } from "./softswitches"
 
 // DreamGrafix's 3200-colour ("SBC") mode paints 320x200 pictures with a palette
@@ -171,4 +171,66 @@ test("a refresh the classic scanner drew hands the UI no per-line palettes", () 
   captureShrBeamLine(0)
   beginShrFrame()
   expect(getShrLinePalettes().length).toBe(200 * 32)
+})
+
+// Above the reference clock DreamGrafix's band-by-band reload can lose the race
+// with the beam: band k+1's table lands while the last row of band k is still
+// unscanned, so that row latches the next band's colours (the single wrong line
+// at the top of each band). The store capture holds the colours the guest wrote
+// for that row's own slot, so the seal folds it back.
+const tearFirstBand = (speedMode: number): Uint8Array => {
+  // The machine reset that comes with the machine/speed switch clears the SHR
+  // registers and the sealed frame, so set those first, seal, and only then put
+  // the video state back.
+  doSetMachineName("APPLE2GS")
+  doSetSpeedMode(speedMode)
+  resetShr()
+  staircase()
+  try {
+    beamToRow(0)
+    for (let slot = 0; slot < 16; slot++) setSlot(slot, 0x10 + slot) // band 0
+    for (let row = 0; row < 15; row++) {
+      beamToRow(row)
+      captureShrBeamLine(row)
+    }
+    // Band 1's sweep lands while the beam is on row 15, the last row of band 0.
+    beamToRow(15)
+    for (let slot = 15; slot >= 0; slot--) setSlot(slot, 0x20 + slot)
+    for (let row = 15; row < 32; row++) {
+      beamToRow(row)
+      captureShrBeamLine(row)
+    }
+    beginShrFrame()
+    return getShrLinePalettes().slice()
+  } finally {
+    resetCpuSpeedForTesting()
+    doSetSpeedMode(0)
+    doSetMachineName("APPLE2EE")
+  }
+}
+
+const sealedAt = (pal: Uint8Array, row: number) => pal[row * 32]
+
+test("above 2.8 MHz a torn band is sealed from the store capture", () => {
+  const pal = tearFirstBand(2)
+  for (const row of [0, 7, 14]) {
+    const slot = 15 - (row % 16)
+    expect(sealedAt(pal, row)).toBe(0x10 + slot)
+  }
+  // Row 15 latched band 1 (slot 0) but its own band's slot-0 colours were
+  // completely written before the beam got there, so the seal restores them.
+  expect(sealedAt(pal, 15)).toBe(0x10 + 0)
+  for (const row of [16, 24, 31]) {
+    const slot = 15 - (row % 16)
+    expect(sealedAt(pal, row)).toBe(0x20 + slot)
+  }
+})
+
+test("at 2.8 MHz the seal keeps the band-latched colours", () => {
+  // The reference clock must stay byte-identical: no fold is applied there, so
+  // the same fixture seals the stale latch on row 15 instead of restoring it.
+  const pal = tearFirstBand(1)
+  expect(sealedAt(pal, 14)).toBe(0x10 + 1)
+  expect(sealedAt(pal, 15)).toBe(0x20 + 0)
+  expect(sealedAt(pal, 16)).toBe(0x20 + 15)
 })
