@@ -33,6 +33,7 @@ import HgrMagnifier from "./hgrmagnifier"
 import { useGlobalContext } from "./globalcontext"
 import { toggleScanlines } from "./ui_utilities"
 import { getMouseButtonReleaseEvents } from "./mouseevent"
+import { FramePacer } from "./framepacer"
 
 let resizeTimer = 0
 let resizeFrame = 0
@@ -53,8 +54,9 @@ const Apple2Canvas = (props: DisplayProps) => {
   const [magnifierMouseLoc, setMagnifierMouseLoc] = useState([-1, -1])
   const [isCanvasFullScreen, setIsCanvasFullScreen] = useState(false)
   const [withinScreen, setWithinScreen] = useState(false)
-  const startTimeForMaxFramesRef = useRef(0)
+  const startTimeForMaxFramesRef = useRef<number | null>(null)
   const lastFPSLogRef = useRef(0)
+  const framePacerRef = useRef(new FramePacer())
   // Always points at the newest RenderCanvas closure so the perpetual rAF loop
   // below picks up HMR-updated code instead of running the stale one forever.
   const renderCanvasRef = useRef<(timestamp: number) => void>(() => { })
@@ -494,10 +496,9 @@ const Apple2Canvas = (props: DisplayProps) => {
   const [width, height] = getCanvasSize()
 
   const RenderCanvas = (timestamp: number) => {
-    // Paint on every animation frame, never deliberately skip one. Race-the-beam
-    // graphics demos and games whose animation cadence depends on a smooth
-    // display need every emulated frame shown, even at the cost of more CPU.
-    if (mainCanvas && hiddenCanvas.current) {
+    if (mainCanvas && hiddenCanvas.current) checkGamepad()
+
+    if (framePacerRef.current.shouldRender(timestamp) && mainCanvas && hiddenCanvas.current) {
       // Note: Do not add { willReadFrequently: true }, as it increased CPU
       // usage by about 20% in Chrome.
       const ctx = (mainCanvas as HTMLCanvasElement).getContext("2d")
@@ -505,18 +506,16 @@ const Apple2Canvas = (props: DisplayProps) => {
       if (ctx && hiddenCtx) {
         const [w, h] = getCanvasSize()   // always current
         ProcessDisplay(ctx, hiddenCtx, w, h)
-      }
-      checkGamepad()
-    }
 
-    // Calculate and log FPS for every displayed frame.
-    lastFPSLogRef.current++
-    if (lastFPSLogRef.current >= maxFrameSamples) {
-      const avgFPS = (lastFPSLogRef.current / (timestamp - startTimeForMaxFramesRef.current)) * 1000
-      const fps = avgFPS.toFixed(1)
-      props.setAvgFPS(fps)
-      lastFPSLogRef.current = 0
-      startTimeForMaxFramesRef.current = timestamp
+        if (startTimeForMaxFramesRef.current === null) {
+          startTimeForMaxFramesRef.current = timestamp
+        } else if (++lastFPSLogRef.current >= maxFrameSamples) {
+          const avgFPS = (lastFPSLogRef.current / (timestamp - startTimeForMaxFramesRef.current)) * 1000
+          props.setAvgFPS(avgFPS.toFixed(1))
+          lastFPSLogRef.current = 0
+          startTimeForMaxFramesRef.current = timestamp
+        }
+      }
     }
 
     // Changing this refresh interval to be less often has no effect on the "fast" speed.
@@ -735,7 +734,7 @@ const Apple2Canvas = (props: DisplayProps) => {
     // Set initial state here since displayconfig.tsx only updates it on toggle.
     toggleScanlines(getShowScanlines())
 
-    renderCanvasRef.current(0)
+    window.requestAnimationFrame((t) => renderCanvasRef.current(t))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 

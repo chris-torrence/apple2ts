@@ -43,6 +43,8 @@
     "pretest": "npm run check-qr-hgr-assembly && npm run test-po-catalog && npm run test-4cade-db-tool && npm run test:vera-audio-clock",
     "test:vera-audio-clock": "node --test tools/vera-audio-clock.test.mjs tools/vera-audio.test.mjs",
     "test": "jest",
+    "pretest:all": "npm run pretest",
+    "test:all": "jest",
     "generate-qr-hgr-assembly": "node tools/generate-qr-hgr-assembly.mjs",
     "check-qr-hgr-assembly": "node tools/generate-qr-hgr-assembly.mjs --check",
     "prereview-disassembly-tooltips": "npm run generate-i18n-catalogs",
