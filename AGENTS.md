@@ -8,7 +8,7 @@
 
 ## IIgs 3200-colour (DreamGrafix) work in progress
 
-Status as of 2026-12-11. Everything described below is committed to branch `fix/gs-dg3200` (HEAD `40900735`, pushed to `origin/fix/gs-dg3200`); only the new issue-4 investigation in this file is new, and it made no code change.
+Status as of 2026-12-11. Everything described below is committed to branch `fix/gs-dg3200` (code HEAD `40900735`, plus the documentation commit on top; both pushed to `origin/fix/gs-dg3200`). The working tree is clean. Only the new issue-4 investigation in this file is new, and it made no code change.
 
 ### TL;DR for a fresh agent
 
@@ -21,7 +21,7 @@ Status as of 2026-12-11. Everything described below is committed to branch `fix/
 
 ### State
 
-- Branch `fix/gs-dg3200`, HEAD `40900735` (pushed to `origin/fix/gs-dg3200`); `a2c4d8bf` is the merge of upstream `889e54b9` "Limit GUI refresh to 60 fps; speed up warp speed; ..." into `b0747e1b`.
+- Branch `fix/gs-dg3200`: the last code commit is `40900735`; the commit you are reading this in is a docs-only commit on top of it. All pushed to `origin/fix/gs-dg3200`. `a2c4d8bf` is the merge of upstream `889e54b9` "Limit GUI refresh to 60 fps; speed up warp speed; ..." into `b0747e1b`.
 - Upstream merge changed the warp speed to `40 * CYCLES` = 681 200 cycles/refresh (was 408 720) and added `src/ui/framepacer.ts` (60 fps cap) plus `src/ui/canvas.tsx` render gating, `src/ui/framepacer.test.ts` and `src/test/jest_config.test.ts`. `src/worker/gs_speed.test.ts` expectations were updated to 681 200.
 - Committed: the per-line SHR palette pipeline (`src/worker/memory.ts`: beam-time latch `shrBeamLinePal`, per-(row, slot) store cache `shrRowSlotPal`/mask, seal in `beginShrFrame`) and its consumer in `src/ui/graphics.ts` (`processSuperHiRes`).
 - Committed in `17f2c5c6` (band geometry, beam-relative attribution, seal fold + tests), `40900735` (start the band window on the first fully-covered row) and `d7e22810` (mono print of 3200-colour screens); the working tree is clean - nothing is left uncommitted.
