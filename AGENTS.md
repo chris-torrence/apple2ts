@@ -8,22 +8,23 @@
 
 ## IIgs 3200-colour (DreamGrafix) work in progress
 
-Status as of 2026-12-10, after merging upstream. Working notes only: deliberately left uncommitted.
+Status as of 2026-12-11. Everything described below is committed to branch `fix/gs-dg3200` (HEAD `40900735`, pushed to `origin/fix/gs-dg3200`); only the new issue-4 investigation in this file is new, and it made no code change.
 
 ### TL;DR for a fresh agent
 
 - Already fixed and committed: 3200-colour Super Hi-Res display at 2.8 MHz, and picviewer at every speed. These are the known-good behaviour; do not regress them.
-- Uncommitted, user-accepted: the `iwii.ts` printer-decoder fix (a mono print of a 3200-colour picture prints the picture instead of garbage).
-- Uncommitted, implemented and **live-verified in the running emulator** (2026-12-10), awaiting the user's own look: the DreamGrafix **editor** palette fix above 2.8 MHz (see "The fix that is now in the tree"). The user's 7.1 MHz 「算正常, 但有一條線和一些小瑕疵」 was the last band's first row (`158`) plus chrome rows; the 14.3 MHz screenshots showed a bright line at *every* band boundary. The cause turned out to be a wrong one-row "rotation" of the band window (a speculative fix from earlier the same day), not DreamGrafix: with the window starting on the first row that covers all sixteen slots, the fold reproduces the 2.8 MHz latch exactly. Live check: 2.8/7.1/14.3 canvases are now pixel-identical (max channel-summed difference 0 over the whole screen) and the sealed 7.1/14.3 palette differs from the 2.8 one only on chrome row 12, whose entries that row's pixels never select.
+- Committed and user-accepted: the `iwii.ts` printer-decoder fix (a mono print of a 3200-colour picture prints the picture instead of garbage).
+- Committed (commits `17f2c5c6`, `40900735`) and live-verified: the DreamGrafix **editor** palette fix above 2.8 MHz (see "The fix that is now in the tree"). 2.8/7.1/14.3 canvases are pixel-identical (max channel-summed difference 0 over the whole screen) and the sealed 7.1/14.3 palette differs from the 2.8 one only on chrome row 12, whose entries that row's pixels never select.
 - Open: colour printing from DreamGrafix prints wrong and then hangs DreamGrafix (issue 3, untouched).
+- Open: at 14.3 MHz, pressing a key while a game's demo is still loading can leave the guest in a black-screen 1 MHz loop (issue 4). Root-caused on 2026-12-11 to a guest DP value; **no code change made**, and the user decided on 2026-12-11 to think about the fix before any implementation. Do not implement an automatic downclock without the user's go-ahead.
 - Do not design display changes from guesses. A previous speculative fix passed its unit tests and still broke picviewer at 7.1 MHz in live use; it was reverted the same day. Every change here must have measurements behind it, 2.8 MHz must stay byte-identical, and picviewer must not regress.
 
 ### State
 
-- Branch `fix/gs-dg3200`, HEAD `a2c4d8bf` (merge of upstream `889e54b9` "Limit GUI refresh to 60 fps; speed up warp speed; ..." into `b0747e1b`).
+- Branch `fix/gs-dg3200`, HEAD `40900735` (pushed to `origin/fix/gs-dg3200`); `a2c4d8bf` is the merge of upstream `889e54b9` "Limit GUI refresh to 60 fps; speed up warp speed; ..." into `b0747e1b`.
 - Upstream merge changed the warp speed to `40 * CYCLES` = 681 200 cycles/refresh (was 408 720) and added `src/ui/framepacer.ts` (60 fps cap) plus `src/ui/canvas.tsx` render gating, `src/ui/framepacer.test.ts` and `src/test/jest_config.test.ts`. `src/worker/gs_speed.test.ts` expectations were updated to 681 200.
 - Committed: the per-line SHR palette pipeline (`src/worker/memory.ts`: beam-time latch `shrBeamLinePal`, per-(row, slot) store cache `shrRowSlotPal`/mask, seal in `beginShrFrame`) and its consumer in `src/ui/graphics.ts` (`processSuperHiRes`).
-- Uncommitted in `src/worker/memory.ts` (this session): `buildShrBands` band geometry (staircase walk incl. a truncated last band), beam-relative write attribution in `noteShrPaletteWrite` (no cursor any more), and the seal fold in `beginShrFrame`. Also `src/worker/gs_shr_line_palette.test.ts` (three new tests), `gs_speed.test.ts`, and the user-accepted `iwii.ts`/`iwii.test.ts` printer fix.
+- Committed in `17f2c5c6` (band geometry, beam-relative attribution, seal fold + tests), `40900735` (start the band window on the first fully-covered row) and `d7e22810` (mono print of 3200-colour screens); the working tree is clean - nothing is left uncommitted.
 - The temporary DG engine probe that produced the pacing numbers was a `.test.ts` in `src/worker/` and has been deleted from the tree; a copy lives outside the repo at `%TEMP%\dg3200\probe\dg_engine_probe.test.ts` (copy back into `src/worker/` and run it as a test, then delete again).
 
 ### The fix that is now in the tree (`src/worker/memory.ts`)
@@ -73,6 +74,27 @@ Captured by the user with `rose 3200` open: three samples (`28x` = 804 frames, `
 - Strong suspicion: the guest polls an unimplemented Super Serial Card soft switch while printing in colour and waits forever. Needs a one-shot printer-byte / SSC-access capture to confirm before any change.
 - Printer data path: guest writes the IIgs SCC channel A register file ($C038-$C03B in `memory.ts` with `IWII_ID_STRING` / `sccRxQueue`) -> sink from `setIigsSccPrinterSink` (`motherboard.ts` ~892) -> `passTxCommData` (`worker2main.ts` ~235) -> `MSG_WORKER.COMM_DATA` -> `receiveCommData` (`main2worker.ts` ~910) -> `serialhub.ts` ~87 -> `receivePrinterData` -> `iwii.ts`. The page is wired by `registerSetPrinting` (`imagewriter.tsx` ~147). `gs_printer.test.ts` documents the SSC/SCC model that made the mono case work; read it before touching `serial.ts`. `imagewriterdumpscreen.ts` holds a reference multi-pass colour stream.
 
+### Open issue 4: 14.3 MHz + a key press during a demo load leaves a black screen (root-caused 2026-12-11, no fix yet)
+
+Repro (agent-driven CDP harness, real ~14.3 MHz machine):
+
+- Boot `?boot=1&machine=APPLE2GS&speed=14.3mhz&s5d1=<dgsrv>/rastan1.woz&s5d2=<dgsrv>/rastan2.woz` (Rastan, a ProDOS 8 game, 5.25" disks in slot 5, both bays), wait ~45 s for the title/demo, press `K`, wait ~7 s, press `1`. The 1P game never appears: black screen, footer pinned at `1.03 MHz`, frames keep ticking (FPS 60) but the disk never progresses.
+- Controls with the same keys: 2.8 and 7.1 both play the 1P game to GAME OVER; 14.3 with no keys runs the idle demo to GAME OVER; 14.3 with keys pressed on the title screen loads fine. The defect is specific to *pressing a key while the demo is still running above 2.8 MHz*.
+- Switching to 2.8 MHz during the stall does not recover (footer stays `1.03 MHz`): by then the guest is in its own 1 MHz slow mode. The footer reads `1.03 MHz` in that state because `getIigsCpuCyclesPerRefresh()` returns the fixed 17030 cycles/refresh whenever the guest sits in `$C036` slow mode, whatever the selected clock.
+
+Root cause (from TEMP worker instrumentation + an HTTP diag sink, both since removed):
+
+- The guest is stuck in its **own game code**, bank `$03` (RAM), in a copy loop `$C12E`-`$C1DD` that it entered together with `$C036` slow mode. Decoded: `LDA $0226C2 / INC $C12F / AND #$007F / ASL / TAX / LDY $C1ED,X / LDA $22 / ASL / TAX / LDA $021634,X / ADC $20 / TAX`, then four-byte chunk copies (`B9 xx 00`, `25 28`, `9F xx 00 01`) and `$C1D1 LDA $20 / CLC / ADC #$0004 / STA $20 / DEC $24 / BEQ +3 / JMP $C12E`. A PC ring showed one deterministic path, every PC hit exactly 128 times.
+- `DEC $24` is a **direct-page** countdown; at fault time the guest's **DP is `$FFBA`**, which is not a legal direct page (bank-0 `$FFBA` is ROM), so the decrement never lands and the loop can never finish. Writing `D = 0` from the instrumentation at the second stall dump unblocked it at once (footer returned to 14.3 MHz) - DP is the trap.
+- The DP value comes from the game's own loader epilogue at bank `$03` `$371E7`-`$371E9` = `PLB; PLD`, followed by `SEP #$20 / LDA $E0C035 / ORA #$18 / STA $E0C035 / REP #$20 / CLI / RTL`; the trace shows it returning from a ROM routine at `$FF:BA3E`-`$FF:BA9D` immediately before. So the **stack/DP state is already wrong when the game reaches that epilogue** (`DB` is also garbage, `$61`). This is a guest-state divergence above 2.8 MHz, not a ROM/disk-driver bug we can point at.
+- `$FFBA` never appears at 2.8 or 7.1 - the same key sequence there never reaches the bank-3 `$C12E` path at all (no stall dump in 120-150 s runs, and the game plays). So this is a guest path only taken above 2.8 MHz.
+- Ruled out: instruction batching (forcing `batchingEnabled = false` at 14.3 stalls identically, same `D`/`DB`/`S`); display/palette code (unrelated); the disk-load accelerations are *not* conclusively implicated - with `gsDiskLoadAccelerationEnabled = false` the 14.3 run came out clean, but the host only sustained 5.3 MHz in that configuration, so it is not a clean 14.3 test.
+- Jest cannot reproduce it: there the keys land on the title screen rather than mid-demo, and Jest runs with the load accelerations disabled.
+
+Recommended fix (user has NOT approved it): keep 14+ MHz while idle/loading, but **drop to the 2.8 MHz reference when the user starts playing**. The natural trigger is the first user input (keyboard or joystick) after the machine has been idle for a while (>~20 s), applied worker-side *before* the input reaches the guest, so that whatever load the input starts runs at 2.8. On 2026-12-11 the user chose to think about this before any implementation - do not implement an automatic downclock without their go-ahead. Rejected as contrary to the user's wish: capping the clock to 2.8 while slot-5 media are loading (it would make 14+ loads slow).
+
+Instrumentation recipe if the investigation resumes (nothing of this is in the tree): a TEMP block in `doAdvance6502` (`src/worker/motherboard.ts`) recorded `((PB<<16)|PC)`, A and D per pass into typed-array rings; when `isIigsSlowMode()` persisted for more than `17030 * 90` cycles it POSTed a JSON snapshot (registers, DP words, 0x120 code bytes at the PC page, last 200 PCs, hot-PC census, stack) with `fetch` to `http://127.0.0.1:8898/diag?d=<json>` (a tiny Node sink), and it also dumped the first time DP became `$FFBA`. `%TEMP%\dg3200\` holds the scratch driver `sched.mjs` (boot URL + timed key list + footer polling), `dgsrv.js` (static disk server on 8899 with CORS) and `cdp.mjs` (CDP ops). All of that is scratch, never part of the repo.
+
 ### Constraints learned from this work
 
 - Do not change display or printer code without data that justifies the change; earlier speculative iterations were rejected hard (「越改越爛」).
@@ -98,6 +120,7 @@ Captured by the user with `rose 3200` open: three samples (`28x` = 804 frames, `
   - `noteLateShrStore()` (~3495) - entry point from the four `memSet24` store paths.
   - `getShrLinePalettes()` (~3530) - 200x32 sealed palettes handed to the UI; `getShrDbg()` (~3560), `getShrDump()` - debug census and displayed-buffer dump.
 - `src/worker/motherboard.ts`: `VIDEO_CYCLES_PER_LINE` = 65, `VIDEO_CYCLES_PER_FRAME` = 17030, VBL = 65*70, `iigsBeamPos`, content row = `beamPos/65 - 70`, `getIigsCpuCyclesPerRefresh()` (returns 17030 in `$C036` slow mode), `isIigsSlowMode()`, `doSetSpeedMode()`, `setIigsBeamPosForTesting()`, `setIigsSccPrinterSink()`.
+- `src/worker/motherboard.ts` browser-only disk-load accelerations (relevant to issue 4; from upstream PRs #552/#559, not a regression of this branch): `gsDiskLoadAccelerationEnabled = !isJestWorker` (~343, so Jest never uses them), `advanceGsAztecDelay`/`gsAztecDelaySkip` (~346-408, fast-forwards the 5.25"/slot-6 loader delay loop and resumes at `gsLoaderDelayResumePc`), `releaseGsSlot5EnblHoldover` (~435-500, retires the 3.5" `/ENBL` holdover), `skipGsSlot5SettleDelay` (~534-561, zeroes the DP counters `$68/$69` and resumes the 3.5" settle routine at `$5EA1`), `setGsDiskLoadAccelerationForTesting` (turns the media turbo in `memory.ts` on/off too) and the slot-5 turbo pacer in the run loop (~2250-2400). They are hooks off the per-pass PC check at `~2160-2181`; only `skipGsSlot5SettleDelay`/`advanceGsAztecDelay` write guest state (PC and DP-held counters).
 - `src/common/machine_profile.ts` `GS_SPEED`: mode 0 = 17030, 1 = 46727 (2.8 MHz, default), 2 = 118486 (7.1), 3 = 238640 (14.3), 4 = 681200 (warp, post-merge). The classic profile has different numbers; do not read the mode number as a GS clock.
 - UI: `src/ui/graphics.ts` `processSuperHiRes()` applies the per-line palettes; `src/ui/main2worker.ts` `handleGetShrLinePalettes()`/`handleGetShrRowMode()` read `machineState.shrPalettes`/`shrRowMode`; `src/ui/framepacer.ts` (new upstream) caps the render loop at 60 fps.
 - Tests: `src/worker/gs_shr_line_palette.test.ts` (helpers `resetShr`, `setSlot`, `setScb`, `beamToRow`, `rowPalette`, `staircase`, `paletteSweep`; the fold tests use `tearFirstBand`, and the editor alignment test uses `editorScb`/`editorSweep`), `src/worker/gs_shr_late_store.test.ts`, `src/worker/memory.test.ts`, `src/ui/graphics_shr_rowmode.test.ts`, `src/worker/gs_speed.test.ts`.
@@ -131,9 +154,10 @@ The GUI can be driven from the terminal in this environment; the notes that said
 2. picviewer at 7.1 and 14.3 must stay correct - it is the current known-good case.
 3. The DreamGrafix editor must be correct at 7.1 and 14.3, including the last band's first row (`158`) and the chrome rows.
 4. Printing: mono print of a 3200-colour picture works today; colour print must not regress it.
+5. Speed handling above 2.8 MHz: the user's use case is "leave it at 14+ MHz while the machine loads / while they are away, then play at 2.8 MHz", and a user who presses a key mid-demo must not end up at the black-screen 1 MHz loop of issue 4. Any change here must be measured at a real ~14.3 MHz (footer `~14.3`), must leave 2.8 and 7.1 untouched, and must not slow down 14+ loading beyond what the user asked for. Do not implement the recommended auto-downclock until the user approves the trigger policy.
 
 ### Environment and session notes (this machine)
 
 - Windows, working directory `C:\dev\apple2ts`. The emulator UI is the Vite dev server on `http://localhost:6502` (`npm start`; port from `vite.config.ts`). Source changes appear after a page reload (Ctrl+F5). The chat GUI is `http://127.0.0.1:3080`. Keep both running; do not start a replacement server unless asked.
 - GS/OS and DreamGrafix disk images are the user's local files, not in the repo; they live under `C:\dev\emu\ap2\DISKS`.
-- Reply to the user in Traditional Chinese. Approval prompts are disabled in this session: never request sandbox escalation. Do not commit or push unless asked; this section is deliberately uncommitted. Remove TEMP instrumentation from the tree before reporting.
+- Reply to the user in Traditional Chinese. Approval prompts are disabled in this session: never request sandbox escalation. Do not commit or push unless asked; this section was committed together with the documentation update at the user's request. Remove TEMP instrumentation from the tree before reporting, and check `git status` afterwards - the branch should be clean and in sync with `origin/fix/gs-dg3200`.
