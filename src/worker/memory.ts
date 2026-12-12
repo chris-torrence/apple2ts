@@ -1183,6 +1183,39 @@ export const memSet24 = (address: number, data: number) => {
     }
 }
 
+// A block copy for a device that moves whole buffers (harddrivenative.ts).
+// Banks $02-$7F are linear fast RAM and take one array copy; any other bank,
+// or a bank $02-$7F write while $C036 shadows it, goes a byte at a time.
+export const memSetBlock24 = (address: number, data: Uint8Array) => {
+    for (let i = 0; i < data.length;) {
+        const addr = (address + i) & 0xFFFFFF
+        const bank = addr >> 16
+        const n = Math.min(data.length - i, 0x10000 - (addr & 0xFFFF))
+        if (bank >= 0x02 && bank < 0x80 && !(iigsRegisters[0x36] & 0x10)) {
+            gsRAM.set(data.subarray(i, i + n), addr)
+        } else {
+            for (let j = 0; j < n; j++) memSet24(addr + j, data[i + j])
+        }
+        i += n
+    }
+}
+
+export const memGetBlock24 = (address: number, length: number): Uint8Array => {
+    const out = new Uint8Array(length)
+    for (let i = 0; i < length;) {
+        const addr = (address + i) & 0xFFFFFF
+        const bank = addr >> 16
+        const n = Math.min(length - i, 0x10000 - (addr & 0xFFFF))
+        if (bank >= 0x02 && bank < 0x80) {
+            out.set(gsRAM.subarray(addr, addr + n), i)
+        } else {
+            for (let j = 0; j < n; j++) out[i + j] = memGet24(addr + j)
+        }
+        i += n
+    }
+    return out
+}
+
 // The IIgs ROM installs its interrupt manager (JML $FF79C8) into E1:$0010-$0013
 // and enables VBL interrupts during its interrupt-init routine (ff:78 region).
 // That routine is never reached by the observed boot path, so the ROM's own

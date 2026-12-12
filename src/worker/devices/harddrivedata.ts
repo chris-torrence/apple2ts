@@ -1,8 +1,9 @@
 import { setX, setY, setCarry, s6502, setAccumulator } from "../instructions"
-import { setSlotDriver, memGet, memGet24, getDataBlock, setMemoryBlock, memSet, memSet24 } from "../memory"
+import { setSlotDriver, setSlotIOCallback, memGet, memGet24, getDataBlock, setMemoryBlock, memSet, memSet24 } from "../memory"
 import { getHardDriveData, getHardDriveState, passDriveData } from "./drivestate"
 import { toHex } from "../../common/utility"
 import { parseAssembly } from ".././utility/assembler"
+import { BUILTIN_UNIT, getNativeUnitData, handleNativeDriverIO } from "./harddrivenative"
 
 let timerID: NodeJS.Timeout | number = 0
 
@@ -106,6 +107,7 @@ export const enableHardDrive = (enable = true) => {
   // Hook the instruction *after* the SmartPort entry point's TSX ($C7C4), not
   // the entry itself ($C7C3): see processSmartPortAccessAtEntry.
   setSlotDriver(slot, code, addr + 4, processSmartPortAccessAtEntry)
+  setSlotIOCallback(slot, handleNativeDriverIO)   // A2TS.DRIVER's registers
 }
 
 
@@ -142,8 +144,8 @@ const setSmartPortByte = (addr: number, value: number, extended = false) =>
 
 const hasSmartPortDrive = (unit: number) => unit >= 1 && unit <= SP_DRIVE_UNITS
 
-const getSmartPortDataLength = (unit: number) =>
-  hasSmartPortDrive(unit) ? getHardDriveData(unit)[2] : 0
+// Unit 3 is the card's built-in /A2TS volume (harddrivenative.ts).
+const getSmartPortDataLength = (unit: number) => getNativeUnitData(unit)[2]
 
 // Status byte for a block device:
 // Bit   Function
@@ -172,6 +174,7 @@ const fixBlockCount32MB = (nblocks: number) => nblocks === 0x10000 ? 0xFFFF : nb
 
 const getSmartPortStatusByte = (unitNumber: number, dataLen: number) => {
   if (dataLen === 0) return SP_STATUS_OFFLINE
+  if (unitNumber === BUILTIN_UNIT) return SP_STATUS_WRITEPROT   // read only, never switched
   const ds = getHardDriveState(unitNumber)
   const base = ds?.isWriteProtected ? SP_STATUS_WRITEPROT : SP_STATUS_ONLINE
   // Reading the status acknowledges the change, exactly as pdblock3 does.
@@ -346,8 +349,7 @@ const processSmartPortAccess = () => {
         : read24(spParamList + 4)
       const blockStart = 512 * block
       accessedBlock = block
-      const [dd, offset, dataLen] = hasSmartPortDrive(unitNumber)
-        ? getHardDriveData(unitNumber) : [new Uint8Array(0), 0, 0]
+      const [dd, offset, dataLen] = getNativeUnitData(unitNumber)
       if (dataLen === 0) {
         // No media in the drive. Report "device offline" so the OS knows the
         // difference between "drive is empty" and "read failed".
@@ -382,6 +384,11 @@ const processSmartPortAccess = () => {
         : read24(spParamList + 4)
       const blockStart = 512 * block
       accessedBlock = block
+      if (unitNumber === BUILTIN_UNIT) {
+        setAccumulator(SP_ERROR_WRITE_PROTECTED)
+        setCarry(true)
+        return
+      }
       if (!hasSmartPortDrive(unitNumber)) {
         setAccumulator(SP_ERROR_DEVICE_OFFLINE)
         setCarry(true)
