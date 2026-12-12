@@ -11,6 +11,11 @@ export const ensoniqDocRam = new Uint8Array(0x10000)
 // resshifts[resolution], not a value already adjusted for the wave-table size.
 const DOC_RESSHIFTS = [9, 10, 11, 12, 13, 14, 15, 16]
 const DOC_WAVESIZES = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
+// Wave-table and accumulator masks by wavetblsize. Module-level: generateSamples
+// runs once per DOC chunk, and allocating these two literals per chunk showed up
+// in the IIgs profile.
+const DOC_WAVEMASKS = [0x1ff00, 0x1fe00, 0x1fc00, 0x1f800, 0x1f000, 0x1e000, 0x1c000, 0x18000]
+const DOC_ACCMASKS = [0xff, 0x1ff, 0x3ff, 0x7ff, 0xfff, 0x1fff, 0x3fff, 0x7fff]
 
 // gssquared ensoniq.cpp $C03C system-volume attenuator, Q8. Step 0 is mute;
 // step 15 is 256 (no cut); every other step is a ~2 dB cut. The chip averages
@@ -47,6 +52,15 @@ interface Oscillator {
 
 export class IigsEnsoniq {
   oscillators: Oscillator[] = []
+  // How many voices currently have irqpend set. iigsInterruptPending() is
+  // sampled on every instruction, and the old scan over all 32 voices was a
+  // measurable slice of the IIgs profile. The count makes the overwhelmingly
+  // common "no DOC interrupt" case O(1); when it is non-zero the exact
+  // osce-bounded scan still runs, so the answer never changes.
+  private irqPendCount = 0
+  // Cached result of hasActiveOscillators() (-1 = stale). generateSamples() asks
+  // once per chunk, and the scan covered all 32 voices every time.
+  private activeOscCache = -1
   isReady = false
   constructor() {
     for (let i = 0; i < 32; i++) {
@@ -64,6 +78,10 @@ export class IigsEnsoniq {
     this.irqCallback = cb
   }
   updateIrqStatus() {
+    if (this.irqPendCount === 0) {
+      if (this.irqCallback) this.irqCallback(false)
+      return
+    }
     let any = false
     const cnt = this.osce < 1 ? 1 : this.osce
     for (let i = 0; i < cnt; i++) {
@@ -72,6 +90,7 @@ export class IigsEnsoniq {
     if (this.irqCallback) this.irqCallback(any)
   }
   irqPending(): boolean {
+    if (this.irqPendCount === 0) return false
     const cnt = this.osce < 1 ? 1 : this.osce
     for (let i = 0; i < cnt; i++) {
       if (this.oscillators[i].irqpend) return true
@@ -162,6 +181,8 @@ export class IigsEnsoniq {
       o.accumulator = 0; o.irqpend = 0
       o.keyOnSample = 0; o.lastHaltSegment = 0
     }
+    this.irqPendCount = 0
+    this.activeOscCache = -1
     // clear doc ram
     ensoniqDocRam.fill(0)
   }
@@ -210,6 +231,7 @@ export class IigsEnsoniq {
               retval = i << 1
               this.rege0 = retval | 0x80
               this.oscillators[i].irqpend = 0
+              this.irqPendCount--
               break
             }
           }
@@ -229,6 +251,7 @@ export class IigsEnsoniq {
   }
 
   writeDoc(offset: number, data: number) {
+    this.activeOscCache = -1
     const osc = offset & 0x1f
     if (offset < 0xe0) {
       const group = offset & 0xe0
@@ -395,13 +418,17 @@ export class IigsEnsoniq {
   // is the standard IIgs timer-oscillator tick (Apple TN #23) — the chip must
   // keep advancing it so its end-of-wave IRQ fires and drivers wake from WAI.
   hasActiveOscillators(): boolean {
+    if (this.activeOscCache >= 0) return this.activeOscCache === 1
+    let any = false
     for (let i = 0; i < Math.max(1, this.osce); i++) {
       const o = this.oscillators[i]
       if (!(o.control & 1) && o.freq > 0) {
-        return true
+        any = true
+        break
       }
     }
-    return false
+    this.activeOscCache = any ? 1 : 0
+    return any
   }
 
   // halt_osc() ported verbatim from gssquared ensoniq.cpp (MAME-derived).
@@ -411,6 +438,7 @@ export class IigsEnsoniq {
   // IRQ fires in every case when control bit 3 is set — which is how zero-volume
   // timer oscillators tick IIgs sound drivers (Apple TN #23) and wake WAI.
   private haltOsc(onum: number, type: 0 | 1, accHolder: { v: number }, resshift: number, newCtrl: number) {
+    this.activeOscCache = -1
     const o = this.oscillators[onum]
     const partner = this.oscillators[onum ^ 1]
     let mode = (o.control >> 1) & 3
@@ -459,6 +487,7 @@ export class IigsEnsoniq {
       if (type === 0 && !(newCtrl & 0x08)) {
         return
       }
+      if (!o.irqpend) this.irqPendCount++
       o.irqpend = 1
       // Diagnostic tick counter: every pend assertion is the game's tempo
       // quantum (timer oscillator wraps), measurable per wall second.
@@ -495,8 +524,6 @@ export class IigsEnsoniq {
   // allocated (the old per-video-frame path, kept for tests and callers that
   // take ownership of the block).
   generateSamples(numFrames: number, out?: Int16Array, sysVolume = this.systemVolume): Int16Array {
-    const wavemasks = [0x1ff00,0x1fe00,0x1fc00,0x1f800,0x1f000,0x1e000,0x1c000,0x18000]
-    const accmasks = [0xff,0x1ff,0x3ff,0x7ff,0xfff,0x1fff,0x3fff,0x7fff]
     const ossecs = Math.max(1, this.osce)
     const chan = 2
     const buffer = out ?? new Int16Array(numFrames * chan)
@@ -530,9 +557,9 @@ export class IigsEnsoniq {
         const assigned = (o.control >> 4) & (chan - 1)
         const achan = (chan === 2) ? (assigned ^ 1) : assigned
         if (achan !== ch) continue
-        const wtptr = o.wavetblpointer & wavemasks[o.wavetblsize]
+        const wtptr = o.wavetblpointer & DOC_WAVEMASKS[o.wavetblsize]
         const resshift = DOC_RESSHIFTS[o.resolution] - o.wavetblsize
-        const sizemask = accmasks[o.wavetblsize]
+        const sizemask = DOC_ACCMASKS[o.wavetblsize]
         const vol = o.vol
         const freq = o.freq
         const wtsizeMinus = o.wtsize - 1

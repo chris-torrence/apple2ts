@@ -27,6 +27,9 @@ import {
   resetShrBeamFrame,
   getBorderDisplay,
   noteBorderColorWrite,
+  iigsClearInterrupts,
+  iigsInterruptPending,
+  iigsSignalVbl,
 } from "./memory"
 import { hiresLineToAddress, RamWorksMemoryStart } from "../common/utility"
 import { setIsTesting } from "./worker2main"
@@ -1290,9 +1293,13 @@ test("a IIgs refresh whose tail is IIe scanlines is still sealed for display", (
     // 200 rows, of which the last two were drawn by the IIe scanner.
     const rowMode = getShrRowMode()
     expect(rowMode.length).toBe(200)
-    expect(rowMode.subarray(0, 198).every((v) => v === 1)).toBe(true)
-    expect(rowMode[198]).toBe(0)
-    expect(rowMode[199]).toBe(0)
+    // 200 rows: the visible lines were drawn by the SHR scanner except the last,
+    // which the Mega II drew. Rows 192-199 are scanned inside VBL, so nothing
+    // captured them this refresh and they stay marked as not-SHR.
+    expect(rowMode.length).toBe(200)
+    expect(rowMode.subarray(0, 191).every((v) => v === 1)).toBe(true)
+    expect(rowMode[191]).toBe(0)
+    expect(rowMode.subarray(192).every((v) => v === 0)).toBe(true)
   } finally {
     SWITCHES.NEWVIDEO.isSet = false
     resetShrBeamFrame()
@@ -1389,6 +1396,32 @@ test("a IIgs border refresh starts already carrying the colour left on the wire"
     expect(getBorderDisplay().every((v) => v === 0x0c)).toBe(true)
   } finally {
     resetShrBeamFrame()
+    doSetRom("APPLE2EE")
+    memoryReset()
+  }
+})
+
+test("reading IIgs CLEARINT drops the latched CPU IRQ line", () => {
+  setIsTesting()
+  memoryReset()
+  resetSoftSwitches()
+  doSetRom("APPLE2GS")
+  const previousCpu = (globalThis as any).cpu
+  const clearIrq = jest.fn()
+  try {
+    iigsClearInterrupts()
+    ;(globalThis as any).cpu = { clearIrq }
+    memSet(0xC041, 0x08)
+    iigsSignalVbl()
+    expect(iigsInterruptPending()).toBe(true)
+    clearIrq.mockClear()
+    memGet(0xC047)
+    expect(iigsInterruptPending()).toBe(false)
+    expect(clearIrq).toHaveBeenCalledTimes(1)
+  } finally {
+    if (previousCpu === undefined) delete (globalThis as any).cpu
+    else (globalThis as any).cpu = previousCpu
+    iigsClearInterrupts()
     doSetRom("APPLE2EE")
     memoryReset()
   }
