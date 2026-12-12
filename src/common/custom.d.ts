@@ -225,6 +225,7 @@ type CPU65816SaveState = {
   stopped: boolean,
   waiting: boolean,
   irqPending: boolean,
+  irqBoundaryDisabled: boolean | null,
   cycles: number,
   addrMode: number,
   addrCrossed: boolean,

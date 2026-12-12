@@ -27,6 +27,9 @@ import {
   resetShrBeamFrame,
   getBorderDisplay,
   noteBorderColorWrite,
+  iigsClearInterrupts,
+  iigsInterruptPending,
+  iigsSignalVbl,
 } from "./memory"
 import { hiresLineToAddress, RamWorksMemoryStart } from "../common/utility"
 import { setIsTesting } from "./worker2main"
@@ -1393,6 +1396,32 @@ test("a IIgs border refresh starts already carrying the colour left on the wire"
     expect(getBorderDisplay().every((v) => v === 0x0c)).toBe(true)
   } finally {
     resetShrBeamFrame()
+    doSetRom("APPLE2EE")
+    memoryReset()
+  }
+})
+
+test("reading IIgs CLEARINT drops the latched CPU IRQ line", () => {
+  setIsTesting()
+  memoryReset()
+  resetSoftSwitches()
+  doSetRom("APPLE2GS")
+  const previousCpu = (globalThis as any).cpu
+  const clearIrq = jest.fn()
+  try {
+    iigsClearInterrupts()
+    ;(globalThis as any).cpu = { clearIrq }
+    memSet(0xC041, 0x08)
+    iigsSignalVbl()
+    expect(iigsInterruptPending()).toBe(true)
+    clearIrq.mockClear()
+    memGet(0xC047)
+    expect(iigsInterruptPending()).toBe(false)
+    expect(clearIrq).toHaveBeenCalledTimes(1)
+  } finally {
+    if (previousCpu === undefined) delete (globalThis as any).cpu
+    else (globalThis as any).cpu = previousCpu
+    iigsClearInterrupts()
     doSetRom("APPLE2EE")
     memoryReset()
   }

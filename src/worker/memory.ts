@@ -1904,6 +1904,10 @@ const memGetSoftSwitch = (addr: number): number => {
           case 0xC047:
               vblPending = false
               quarterSecondPending = false
+              iigsIrqLevelDirty = true
+              if (!iigsInterruptPending()) {
+                  (globalThis as any).cpu?.clearIrq?.()
+              }
               return iigsRegisters[0x47] | 0x80
 
           default:

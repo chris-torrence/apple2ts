@@ -143,6 +143,8 @@ export class CPU65816 implements ICPU {
     public stopped: boolean = false
     public waiting: boolean = false
     public irqPending: boolean = false
+    // CLI/SEI/PLP use the pre-instruction I flag at the following IRQ boundary; RTI does not.
+    private irqBoundaryDisabled: boolean | null = null
 
     // --- Cycle accounting ---
     // The 65816's published cycle count equals the number of bus accesses plus a
@@ -181,6 +183,7 @@ export class CPU65816 implements ICPU {
             enteredNativeMode: this.enteredNativeMode,
             stopped: this.stopped, waiting: this.waiting,
             irqPending: this.irqPending,
+            irqBoundaryDisabled: this.irqBoundaryDisabled,
             cycles: this.cycles, addrMode: this.addrMode,
             addrCrossed: this.addrCrossed, blockMoveFirst: this.blockMoveFirst,
             slot5Dp: this.slot5Dp ? { dp: this.slot5Dp.dp, bytes: this.slot5Dp.bytes.slice() } : null,
@@ -202,6 +205,7 @@ export class CPU65816 implements ICPU {
         this.stopped = state.stopped
         this.waiting = state.waiting
         this.irqPending = state.irqPending
+        this.irqBoundaryDisabled = state.irqBoundaryDisabled ?? null
         this.cycles = state.cycles
         this.addrMode = state.addrMode
         this.addrCrossed = state.addrCrossed
@@ -235,6 +239,7 @@ export class CPU65816 implements ICPU {
 
         this.stopped = false
         this.waiting = false
+        this.irqBoundaryDisabled = null
         this.slot5Dp = null
     }
 
@@ -334,10 +339,20 @@ export class CPU65816 implements ICPU {
         this.addrMode = ADDR_MODE_816.NONE
         this.addrCrossed = false
         if (this.stopped) return 1 // Burn 1 cycle
+        const interruptDisabled = this.irqBoundaryDisabled ?? this.getFlag(Status816.I)
+        this.irqBoundaryDisabled = null
         // WAI: wait for an interrupt to arrive, not to be taken. Once one is
         // pending, fall through and service it (web-a2e: waiting_ cleared then
         // the pending NMI/IRQ is taken).
-        const hasHardwareIrq = this.irqPending || (s6502.flagIRQ !== 0) || iigsInterruptPending()
+        // The IIgs IRQ line is level-triggered: sample the sources live at every
+        // instruction boundary instead of trusting the latched irqPending flag.
+        // The latch is only refreshed by the run loop, which under instruction
+        // batching (above ~7 MHz) can be up to a batch behind; a source that a
+        // guest read acknowledged in the meantime (e.g. the ROM's ADB dispatcher
+        // reading $C026) would then fire one spurious interrupt at the next I=0
+        // boundary and corrupt loader state. `irqPending` is kept for save-state
+        // compatibility but no longer decides whether an interrupt is taken.
+        const hasHardwareIrq = (s6502.flagIRQ !== 0) || iigsInterruptPending()
         if (this.waiting) {
             if (!hasHardwareIrq) return 1
             this.waiting = false
@@ -345,7 +360,7 @@ export class CPU65816 implements ICPU {
         // Sample IRQ before the next opcode fetch. A hardware IRQ takes the
         // $FFFE (emulation) / $FFEE (native) vector; software=false keeps the
         // B flag clear so the handler can tell it was hardware.
-        if (!this.getFlag(Status816.I) && hasHardwareIrq) {
+        if (!interruptDisabled && hasHardwareIrq) {
             this.irqPending = false
             this.interrupt(VEC_N_IRQ, VEC_E_IRQ, false)
             // Two dummy fetches, three pushes and the vector pair: 7 cycles in
@@ -638,8 +653,8 @@ export class CPU65816 implements ICPU {
             // --- Flags ---
             case 0x18: this.setFlag(Status816.C, false); this.simple(); break // CLC
             case 0x38: this.setFlag(Status816.C, true); this.simple(); break  // SEC
-            case 0x58: this.setFlag(Status816.I, false); this.simple(); break // CLI
-            case 0x78: this.setFlag(Status816.I, true); this.simple(); break  // SEI
+            case 0x58: this.irqBoundaryDisabled = this.getFlag(Status816.I); this.setFlag(Status816.I, false); this.simple(); break // CLI
+            case 0x78: this.irqBoundaryDisabled = this.getFlag(Status816.I); this.setFlag(Status816.I, true); this.simple(); break  // SEI
             case 0xB8: this.setFlag(Status816.V, false); this.simple(); break // CLV
             case 0xD8: this.setFlag(Status816.D, false); this.simple(); break // CLD
             case 0xF8: this.setFlag(Status816.D, true); this.simple(); break  // SED
@@ -667,7 +682,7 @@ export class CPU65816 implements ICPU {
             case 0x5A: this.opPush("Y"); break // PHY
             case 0x7A: this.opPop("Y"); break  // PLY
             case 0x08: this.opPush("P"); break // PHP
-            case 0x28: this.opPop("P"); break  // PLP
+            case 0x28: this.irqBoundaryDisabled = this.getFlag(Status816.I); this.opPop("P"); break  // PLP
             case 0x8B: this.opPush("B"); break // PHB
             case 0xAB: this.opPop("B"); break  // PLB
             case 0x0B: this.opPush("D"); break // PHD
