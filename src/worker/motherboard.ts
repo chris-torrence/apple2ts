@@ -108,6 +108,7 @@ import {
   requestConditionalInputTermination,
 } from "./conditional_input"
 import { enableHardDrive } from "./devices/harddrivedata"
+import { resetNativeHardDrive } from "./devices/harddrivenative"
 import { parseAssembly } from "./utility/assembler"
 import { code } from "../common/assemblycode"
 import { clearTracelog, getTracelog, updateTrace } from "./tracelog"
@@ -1083,6 +1084,7 @@ export const doBoot = () => {
 
   const isIigs = isGSMachine(machineName)
 
+  resetNativeHardDrive()   // power-on: /A2TS back, no unit ejected
   if (isIigs ? hasHardDriveMounted() : (!softCard.enabled || hasHardDriveMounted())) {
     enableHardDrive()
   }

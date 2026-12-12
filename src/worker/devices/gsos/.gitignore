@@ -1,0 +1,7 @@
+# Merlin 32 listings and the assembled load files: a2tsvolume.generated.ts holds the files
+*_Output.txt
+*_Symbols.txt
+_FileInformation.txt
+A2TS.DRIVER
+A2TS.INIT
+A2TS.INSTALL
